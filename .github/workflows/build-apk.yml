@@ -30,13 +30,13 @@ jobs:
             flutter create . --platforms=android --org com.ibnalmukhtar --project-name ibn_mukhtar_pos_app
           fi
 
-      - name: Configure Android Manifest, Brand Icon, Name & Desugaring
+      - name: Configure Android Manifest, Firebase FCM, Brand Icon, Name & Desugaring
         run: |
           python3 - << 'PY'
           import re, shutil
           from pathlib import Path
 
-          # 1. AndroidManifest.xml permissions, camera feature, cleartext LAN, app label
+          # 1. AndroidManifest.xml permissions, camera feature, cleartext LAN, app label & FCM defaults
           m = Path("android/app/src/main/AndroidManifest.xml")
           txt = m.read_text(encoding="utf-8")
           perms = [
@@ -53,12 +53,47 @@ jobs:
           if "usesCleartextTraffic" not in txt:
               txt = txt.replace("<application", '<application android:usesCleartextTraffic="true"', 1)
           txt = re.sub(r'android:label="[^"]*"', 'android:label="إدارة لمسات منزلية"', txt, count=1)
+
+          fcm_meta = (
+              '        <meta-data\n'
+              '            android:name="com.google.firebase.messaging.default_notification_channel_id"\n'
+              '            android:value="ibn_mukhtar_pos_alerts"/>\n'
+              '        <meta-data\n'
+              '            android:name="com.google.firebase.messaging.default_notification_icon"\n'
+              '            android:resource="@mipmap/ic_launcher"/>\n'
+          )
+          if "default_notification_channel_id" not in txt:
+              txt = txt.replace("</application>", f"{fcm_meta}    </application>", 1)
           m.write_text(txt, encoding="utf-8")
 
-          # 2. Enable coreLibraryDesugaring + minSdk 21
+          # 2. Copy google-services.json into android/app/
+          gs_src = Path("firebase/google-services.json")
+          if gs_src.exists():
+              shutil.copy2(gs_src, Path("android/app/google-services.json"))
+
+          # 3. Add Google Services plugin to android/settings.gradle.kts
+          settings_kts = Path("android/settings.gradle.kts")
+          if settings_kts.exists():
+              s = settings_kts.read_text(encoding="utf-8")
+              if "com.google.gms.google-services" not in s:
+                  s = s.replace(
+                      "plugins {",
+                      'plugins {\n    id("com.google.gms.google-services") version "4.4.2" apply false',
+                      1,
+                  )
+              settings_kts.write_text(s, encoding="utf-8")
+
+          # 4. Configure applicationId = com.ibnalmukhtar.pos, Google Services plugin, minSdk 23 & desugaring
           kts = Path("android/app/build.gradle.kts")
           if kts.exists():
               g = kts.read_text(encoding="utf-8")
+              if "com.google.gms.google-services" not in g:
+                  g = g.replace(
+                      "plugins {",
+                      'plugins {\n    id("com.google.gms.google-services")',
+                      1,
+                  )
+              g = re.sub(r'applicationId\s*=\s*"[^"]*"', 'applicationId = "com.ibnalmukhtar.pos"', g)
               if "isCoreLibraryDesugaringEnabled" not in g:
                   g = g.replace(
                       "compileOptions {",
@@ -74,10 +109,10 @@ jobs:
                       )
                   else:
                       g += '\ndependencies {\n    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")\n}\n'
-              g = re.sub(r"minSdk\s*=\s*flutter\.minSdkVersion", "minSdk = 21", g)
+              g = re.sub(r"minSdk\s*=\s*(?:flutter\.minSdkVersion|\d+)", "minSdk = 23", g)
               kts.write_text(g, encoding="utf-8")
 
-          # 3. Replace Android launcher icons with brand logo & remove default adaptive XML override
+          # 5. Replace Android launcher icons with brand logo & remove default adaptive XML override
           res_root = Path("android/app/src/main/res")
           anydpi = res_root / "mipmap-anydpi-v26"
           if anydpi.exists():

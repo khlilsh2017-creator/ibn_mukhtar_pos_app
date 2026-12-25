@@ -1,7 +1,16 @@
 import 'dart:async';
+import 'package:firebase_core/firebase_core.dart';
+import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'api_client.dart';
+
+@pragma('vm:entry-point')
+Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
+  try {
+    await Firebase.initializeApp();
+  } catch (_) {}
+}
 
 class AppNotification {
   final String id;
@@ -41,6 +50,10 @@ class NotificationService extends ChangeNotifier {
   NotificationService._();
   static final NotificationService instance = NotificationService._();
 
+  static const String _channelId = 'ibn_mukhtar_pos_alerts';
+  static const String _channelName = 'تنبيهات إدارة لمسات منزلية';
+  static const String _channelDesc = 'إشعارات الطلبات الجديدة والنواقص وتحديثات النظام المحاسبي';
+
   final FlutterLocalNotificationsPlugin _plugin = FlutterLocalNotificationsPlugin();
   final Set<String> _shownLocalIds = {};
   List<AppNotification> _items = [];
@@ -48,10 +61,14 @@ class NotificationService extends ChangeNotifier {
   bool _initialized = false;
   bool _firstFetchDone = false;
   bool _loading = false;
+  String? _fcmToken;
+  bool _fcmRegistered = false;
 
   List<AppNotification> get items => _items;
   bool get loading => _loading;
   int get unreadCount => _items.where((e) => !e.isRead).length;
+  String? get fcmToken => _fcmToken;
+  bool get fcmRegistered => _fcmRegistered;
 
   Future<void> init() async {
     if (_initialized) return;
@@ -62,13 +79,86 @@ class NotificationService extends ChangeNotifier {
       final androidPlugin =
           _plugin.resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>();
       await androidPlugin?.requestNotificationsPermission();
+      await androidPlugin?.createNotificationChannel(
+        const AndroidNotificationChannel(
+          _channelId,
+          _channelName,
+          description: _channelDesc,
+          importance: Importance.max,
+          playSound: true,
+          enableVibration: true,
+        ),
+      );
     } catch (_) {}
+
+    // Initialize Firebase Cloud Messaging listeners
+    try {
+      final fcm = FirebaseMessaging.instance;
+      await fcm.requestPermission(
+        alert: true,
+        badge: true,
+        sound: true,
+        provisional: false,
+      );
+      await fcm.setForegroundNotificationPresentationOptions(
+        alert: true,
+        badge: true,
+        sound: true,
+      );
+
+      FirebaseMessaging.onMessage.listen((RemoteMessage msg) {
+        final title = msg.notification?.title ??
+            (msg.data['title']?.toString()) ??
+            'إدارة لمسات منزلية';
+        final body = msg.notification?.body ??
+            (msg.data['body']?.toString()) ??
+            (msg.data['message']?.toString()) ??
+            '';
+        final msgId = msg.messageId ?? '${title}_${body}_${DateTime.now().millisecondsSinceEpoch}';
+        _showRawBanner(msgId, title, body);
+        if (ApiClient.instance.isLoggedIn) {
+          refresh(silent: true);
+        }
+      });
+
+      FirebaseMessaging.onMessageOpenedApp.listen((_) {
+        if (ApiClient.instance.isLoggedIn) {
+          refresh(silent: true);
+        }
+      });
+
+      fcm.onTokenRefresh.listen((newToken) {
+        _fcmToken = newToken;
+        if (ApiClient.instance.isLoggedIn) {
+          registerFcmToken(forcedToken: newToken);
+        }
+      });
+    } catch (_) {}
+
     _initialized = true;
+  }
+
+  Future<void> registerFcmToken({String? forcedToken}) async {
+    if (!ApiClient.instance.isLoggedIn) return;
+    try {
+      final token = forcedToken ?? await FirebaseMessaging.instance.getToken();
+      if (token == null || token.trim().isEmpty) return;
+      _fcmToken = token;
+      await ApiClient.instance.post('/api/register-admin-fcm-token', {
+        'token': token,
+        'device_info': 'Android - إدارة لمسات منزلية',
+      });
+      _fcmRegistered = true;
+      notifyListeners();
+    } catch (_) {
+      // Non-admin users receive 403 from /api/register-admin-fcm-token; ignore silently.
+    }
   }
 
   void startPolling() {
     stopPolling();
     if (!ApiClient.instance.isLoggedIn) return;
+    registerFcmToken();
     refresh(silent: false);
     _timer = Timer.periodic(const Duration(seconds: 25), (_) {
       if (ApiClient.instance.isLoggedIn) {
@@ -97,7 +187,7 @@ class NotificationService extends ChangeNotifier {
         if (!n.isRead && n.id.isNotEmpty && !_shownLocalIds.contains(n.id)) {
           _shownLocalIds.add(n.id);
           if (_firstFetchDone) {
-            await _showLocalBanner(n);
+            await _showRawBanner(n.id, n.title, n.body);
           }
         }
       }
@@ -110,21 +200,21 @@ class NotificationService extends ChangeNotifier {
     }
   }
 
-  Future<void> _showLocalBanner(AppNotification n) async {
+  Future<void> _showRawBanner(String key, String title, String body) async {
     try {
       const androidDetails = AndroidNotificationDetails(
-        'ibn_mukhtar_pos_alerts',
-        'تنبيهات نظام ابن المختار POS',
-        channelDescription: 'إشعارات الطلبات الجديدة والنواقص وتحديثات النظام المحاسبي',
+        _channelId,
+        _channelName,
+        channelDescription: _channelDesc,
         importance: Importance.max,
         priority: Priority.high,
         playSound: true,
         enableVibration: true,
       );
       await _plugin.show(
-        n.id.hashCode & 0x7FFFFFFF,
-        n.title,
-        n.body,
+        key.hashCode & 0x7FFFFFFF,
+        title,
+        body,
         const NotificationDetails(android: androidDetails),
       );
     } catch (_) {}
