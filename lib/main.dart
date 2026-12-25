@@ -2,12 +2,15 @@ import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'core/api_client.dart';
 import 'core/app_theme.dart';
+import 'core/notification_service.dart';
 import 'screens/login_screen.dart';
 import 'screens/main_shell.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  await ThemeController.instance.init();
   await ApiClient.instance.init();
+  await NotificationService.instance.init();
   runApp(const IbnMukhtarPosApp());
 }
 
@@ -16,18 +19,25 @@ class IbnMukhtarPosApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'ابن المختار POS',
-      debugShowCheckedModeBanner: false,
-      theme: AppTheme.lightTheme(),
-      locale: const Locale('ar'),
-      supportedLocales: const [Locale('ar'), Locale('en')],
-      localizationsDelegates: const [
-        GlobalMaterialLocalizations.delegate,
-        GlobalWidgetsLocalizations.delegate,
-        GlobalCupertinoLocalizations.delegate,
-      ],
-      home: ApiClient.instance.isLoggedIn ? const MainShell() : const LoginScreen(),
+    return ListenableBuilder(
+      listenable: ThemeController.instance,
+      builder: (context, _) {
+        return MaterialApp(
+          title: 'إدارة لمسات منزلية',
+          debugShowCheckedModeBanner: false,
+          theme: AppTheme.lightTheme(),
+          darkTheme: AppTheme.darkTheme(),
+          themeMode: ThemeController.instance.mode,
+          locale: const Locale('ar'),
+          supportedLocales: const [Locale('ar'), Locale('en')],
+          localizationsDelegates: const [
+            GlobalMaterialLocalizations.delegate,
+            GlobalWidgetsLocalizations.delegate,
+            GlobalCupertinoLocalizations.delegate,
+          ],
+          home: ApiClient.instance.isLoggedIn ? const MainShell() : const LoginScreen(),
+        );
+      },
     );
   }
 }

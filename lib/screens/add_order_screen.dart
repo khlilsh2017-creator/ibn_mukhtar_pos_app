@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import '../core/api_client.dart';
 import '../core/app_theme.dart';
 import '../core/formatters.dart';
@@ -10,13 +11,7 @@ class _OrderLine {
   double quantity;
   double unitPrice;
 
-  _OrderLine({
-    required this.productId,
-    required this.name,
-    required this.unitPrice,
-    this.quantity = 1,
-  });
-
+  _OrderLine({required this.productId, required this.name, required this.unitPrice, this.quantity = 1});
   double get total => quantity * unitPrice;
 }
 
@@ -33,9 +28,34 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
   final _addressCtrl = TextEditingController();
   final _deliveryFeeCtrl = TextEditingController(text: '0');
   final _discountCtrl = TextEditingController(text: '0');
-  final _prepaidAmountCtrl = TextEditingController(text: '0');
+  final _prepaidWalletCtrl = TextEditingController(text: '0');
+  final _prepaidCashCtrl = TextEditingController(text: '0');
+  final _couponCtrl = TextEditingController();
   final _notesCtrl = TextEditingController();
   final _searchCtrl = TextEditingController();
+
+  static const _governorates = [
+    'صنعاء',
+    'عدن',
+    'تعز',
+    'إب',
+    'الحديدة',
+    'ذمار',
+    'حضرموت',
+    'مأرب',
+    'عمران',
+    'حجة',
+    'صعدة',
+    'البيضاء',
+    'الضالع',
+    'لحج',
+    'أبين',
+    'شبوة',
+    'المحويت',
+    'ريمة',
+    'الجوف',
+    'المهرة',
+  ];
 
   String _governorate = 'صنعاء';
   String _deliveryType = 'داخل صنعاء';
@@ -47,6 +67,8 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
   bool _loading = true;
   bool _submitting = false;
   bool _lookingUpPhone = false;
+  String _lastLookedUpPhone = '';
+  bool _handlingPhoneChange = false;
 
   List<Map<String, dynamic>> _products = [];
   List<Map<String, dynamic>> _drivers = [];
@@ -66,7 +88,9 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
     _addressCtrl.dispose();
     _deliveryFeeCtrl.dispose();
     _discountCtrl.dispose();
-    _prepaidAmountCtrl.dispose();
+    _prepaidWalletCtrl.dispose();
+    _prepaidCashCtrl.dispose();
+    _couponCtrl.dispose();
     _notesCtrl.dispose();
     _searchCtrl.dispose();
     super.dispose();
@@ -97,6 +121,95 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
     }
   }
 
+  Future<void> _smartPaste() async {
+    final clip = await Clipboard.getData(Clipboard.kTextPlain);
+    final text = clip?.text?.trim() ?? '';
+    if (text.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('الحافظة فارغة')));
+      return;
+    }
+    final normalized = Fmt.normalizeDigits(text);
+    final phoneMatch = RegExp(r'(?:967|0)?(7[01378]\d{7})').firstMatch(normalized.replaceAll(RegExp(r'[\s\-]'), ''));
+    if (phoneMatch != null) {
+      _phoneCtrl.text = phoneMatch.group(1)!;
+    }
+    final lines = text.split(RegExp(r'[
+]+')).map((e) => e.trim()).where((e) => e.isNotEmpty).toList();
+    for (final line in lines) {
+      if (_nameCtrl.text.trim().isEmpty && !RegExp(r'\d{7,}').hasMatch(Fmt.normalizeDigits(line))) {
+        _nameCtrl.text = line.replaceFirst(RegExp(r'^(الاسم|اسم|العميل)\s*[:\-]?\s*'), '');
+      } else if (_addressCtrl.text.trim().isEmpty &&
+          !RegExp(r'\d{7,}').hasMatch(Fmt.normalizeDigits(line)) &&
+          line != _nameCtrl.text) {
+        _addressCtrl.text = line.replaceFirst(RegExp(r'^(العنوان|الموقع|المنطقة)\s*[:\-]?\s*'), '');
+      }
+    }
+    setState(() {});
+    if (_phoneCtrl.text.isNotEmpty) {
+      await _lookupCustomerByPhone();
+    }
+  }
+
+  
+  void _onPhoneChanged(String raw) {
+    if (_handlingPhoneChange) return;
+    _handlingPhoneChange = true;
+    try {
+      final normalized = Fmt.normalizeDigits(raw);
+      // Match Yemeni mobile with optional +967 / 00967 / 967 / 0 prefix, or any 9+ digit number
+      final match = RegExp(r'(?:\+967|00967|967|0)?[\s\-]*?(7[01378](?:[\s\-]*\d){7})').firstMatch(normalized);
+      String cleanPhone = '';
+      String remainingText = '';
+
+      if (match != null) {
+        cleanPhone = match.group(1)!.replaceAll(RegExp(r'[^0-9]'), '');
+        remainingText = normalized.replaceRange(match.start, match.end, ' ');
+      } else {
+        final digitsOnly = normalized.replaceAll(RegExp(r'[^0-9]'), '');
+        if (digitsOnly.startsWith('00967') && digitsOnly.length >= 14) {
+          cleanPhone = digitsOnly.substring(5, 14);
+        } else if (digitsOnly.startsWith('967') && digitsOnly.length >= 12) {
+          cleanPhone = digitsOnly.substring(3, 12);
+        } else if (digitsOnly.startsWith('0') && digitsOnly.length == 10) {
+          cleanPhone = digitsOnly.substring(1);
+        } else {
+          cleanPhone = digitsOnly;
+        }
+        remainingText = normalized.replaceAll(RegExp(r'[0-9\+\-\(\)\s]+'), ' ');
+      }
+
+      // Clean leftover Arabic/text and move it automatically to Address field
+      remainingText = remainingText
+          .replaceAll(RegExp(r'[\+\-_:;\|]+'), ' ')
+          .replaceAll(RegExp(r'\s+'), ' ')
+          .trim();
+
+      if (remainingText.isNotEmpty) {
+        final currentAddr = _addressCtrl.text.trim();
+        if (currentAddr.isEmpty) {
+          _addressCtrl.text = remainingText;
+        } else if (!currentAddr.contains(remainingText)) {
+          _addressCtrl.text = '$currentAddr - $remainingText';
+        }
+      }
+
+      if (cleanPhone != raw) {
+        _phoneCtrl.value = TextEditingValue(
+          text: cleanPhone,
+          selection: TextSelection.collapsed(offset: cleanPhone.length),
+        );
+      }
+
+      // Auto-lookup automatically as soon as phone reaches 9 digits
+      if (cleanPhone.length == 9 && cleanPhone != _lastLookedUpPhone) {
+        _lastLookedUpPhone = cleanPhone;
+        _lookupCustomerByPhone();
+      }
+    } finally {
+      _handlingPhoneChange = false;
+    }
+  }
+
   Future<void> _lookupCustomerByPhone() async {
     final phone = Fmt.normalizePhone(_phoneCtrl.text);
     if (phone.length < 7) return;
@@ -109,18 +222,13 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
       if (cust != null && mounted) {
         setState(() {
           _customerId = Fmt.toInt(cust['id']);
-          if (_nameCtrl.text.trim().isEmpty && cust['name'] != null) {
-            _nameCtrl.text = cust['name'].toString();
-          }
-          if (_addressCtrl.text.trim().isEmpty && cust['address'] != null) {
-            _addressCtrl.text = cust['address'].toString();
-          }
-          if (cust['governorate'] != null && cust['governorate'].toString().isNotEmpty) {
-            _governorate = cust['governorate'].toString();
-          }
+          if (_nameCtrl.text.trim().isEmpty && cust['name'] != null) _nameCtrl.text = cust['name'].toString();
+          if (_addressCtrl.text.trim().isEmpty && cust['address'] != null) _addressCtrl.text = cust['address'].toString();
+          final g = (cust['governorate'] ?? '').toString();
+          if (_governorates.contains(g)) _governorate = g;
         });
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('تم جلب بيانات العميل: ${cust['name'] ?? phone}'), duration: const Duration(seconds: 2)),
+          SnackBar(content: Text('عميل مسجل: ${cust['name'] ?? phone}'), backgroundColor: AppTheme.success),
         );
       }
     } catch (_) {
@@ -155,7 +263,9 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
       final c = (p['product_code'] ?? '').toString().trim().toLowerCase();
       if (b == target || c == target) {
         _addProduct(p);
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('تمت إضافة: ${p['name']}')));
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('أُضيف للطلب: ${p['name']}'), backgroundColor: AppTheme.success),
+        );
         return;
       }
     }
@@ -164,6 +274,15 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
 
   double get _itemsTotal => _items.fold(0.0, (s, e) => s + e.total);
   double get _grandTotal => (_itemsTotal - Fmt.toDouble(_discountCtrl.text) + Fmt.toDouble(_deliveryFeeCtrl.text)).clamp(0, double.infinity);
+  double get _prepaidTotal {
+    if (_paymentMethod == 'مدفوع مسبقاً (محفظة)') return _grandTotal;
+    if (_paymentMethod == 'مدفوع مسبقاً (مختلط)') {
+      return Fmt.toDouble(_prepaidWalletCtrl.text) + Fmt.toDouble(_prepaidCashCtrl.text);
+    }
+    return 0;
+  }
+
+  double get _codRemaining => (_grandTotal - _prepaidTotal).clamp(0, double.infinity);
 
   Future<void> _submitOrder() async {
     final phone = Fmt.normalizePhone(_phoneCtrl.text);
@@ -177,9 +296,8 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
       return;
     }
 
-    final reqId = 'mob-${DateTime.now().millisecondsSinceEpoch}';
     final payload = <String, dynamic>{
-      'client_request_id': reqId,
+      'client_request_id': 'mob-${DateTime.now().millisecondsSinceEpoch}',
       'customer_id': _customerId,
       'customer_name': name,
       'customer_phone': phone,
@@ -191,15 +309,11 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
       'delivery_fee': Fmt.toDouble(_deliveryFeeCtrl.text),
       'discount': Fmt.toDouble(_discountCtrl.text),
       'discount_type': 'fixed',
+      'coupon_code': _couponCtrl.text.trim(),
       'notes': _notesCtrl.text.trim(),
       'total_amount': _grandTotal,
       'items': _items
-          .map((e) => {
-                'product_id': e.productId,
-                'quantity': e.quantity,
-                'unit_price': e.unitPrice,
-                'discount': 0,
-              })
+          .map((e) => {'product_id': e.productId, 'quantity': e.quantity, 'unit_price': e.unitPrice, 'discount': 0})
           .toList(),
     };
 
@@ -208,7 +322,8 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
       payload['prepaid_wallet_amount'] = _grandTotal;
     } else if (_paymentMethod == 'مدفوع مسبقاً (مختلط)') {
       payload['prepaid_wallet_id'] = _walletId;
-      payload['prepaid_wallet_amount'] = Fmt.toDouble(_prepaidAmountCtrl.text);
+      payload['prepaid_wallet_amount'] = Fmt.toDouble(_prepaidWalletCtrl.text);
+      payload['prepaid_cash_amount'] = Fmt.toDouble(_prepaidCashCtrl.text);
     }
 
     setState(() => _submitting = true);
@@ -237,7 +352,8 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
         : _products
             .where((p) =>
                 (p['name'] ?? '').toString().toLowerCase().contains(q) ||
-                (p['barcode'] ?? '').toString().toLowerCase().contains(q))
+                (p['barcode'] ?? '').toString().toLowerCase().contains(q) ||
+                (p['product_code'] ?? '').toString().toLowerCase().contains(q))
             .take(15)
             .toList();
 
@@ -245,11 +361,13 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
       appBar: AppBar(
         title: const Text('إنشاء طلب إنترنت'),
         actions: [
-          IconButton(
-            tooltip: 'مسح باركود',
-            icon: const Icon(Icons.qr_code_scanner),
-            onPressed: _scanBarcode,
+          TextButton.icon(
+            style: TextButton.styleFrom(foregroundColor: Colors.white),
+            onPressed: _smartPaste,
+            icon: const Icon(Icons.content_paste_go, size: 18),
+            label: const Text('لصق ذكي'),
           ),
+          IconButton(icon: const Icon(Icons.qr_code_scanner), onPressed: _scanBarcode),
         ],
       ),
       body: _loading
@@ -263,11 +381,22 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        const Text('بيانات العميل والتوصيل', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 15)),
-                        const SizedBox(height: 10),
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            const Text('بيانات العميل والتوصيل', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 15)),
+                            TextButton.icon(
+                              onPressed: _smartPaste,
+                              icon: const Icon(Icons.auto_fix_high, size: 16),
+                              label: const Text('لصق من واتساب'),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 8),
                         TextField(
                           controller: _phoneCtrl,
-                          keyboardType: TextInputType.phone,
+                          keyboardType: TextInputType.text,
+                          onChanged: _onPhoneChanged,
                           decoration: InputDecoration(
                             labelText: 'رقم هاتف العميل *',
                             prefixIcon: const Icon(Icons.phone),
@@ -276,40 +405,27 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                                     padding: EdgeInsets.all(12),
                                     child: SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2)),
                                   )
-                                : IconButton(
-                                    tooltip: 'جلب بيانات العميل',
-                                    icon: const Icon(Icons.person_search),
-                                    onPressed: _lookupCustomerByPhone,
-                                  ),
+                                : IconButton(icon: const Icon(Icons.person_search), onPressed: _lookupCustomerByPhone),
                           ),
                           onEditingComplete: _lookupCustomerByPhone,
                         ),
                         const SizedBox(height: 10),
-                        TextField(
-                          controller: _nameCtrl,
-                          decoration: const InputDecoration(labelText: 'اسم العميل *', prefixIcon: Icon(Icons.person)),
-                        ),
+                        TextField(controller: _nameCtrl, decoration: const InputDecoration(labelText: 'اسم العميل *', prefixIcon: Icon(Icons.person))),
                         const SizedBox(height: 10),
-                        TextField(
-                          controller: _addressCtrl,
-                          decoration: const InputDecoration(labelText: 'العنوان التفصيلي', prefixIcon: Icon(Icons.location_on_outlined)),
-                        ),
+                        TextField(controller: _addressCtrl, decoration: const InputDecoration(labelText: 'العنوان التفصيلي', prefixIcon: Icon(Icons.location_on_outlined))),
                         const SizedBox(height: 10),
                         Row(
                           children: [
                             Expanded(
                               child: DropdownButtonFormField<String>(
-                                value: _deliveryType,
-                                decoration: const InputDecoration(labelText: 'نوع التوصيل'),
-                                items: const [
-                                  DropdownMenuItem(value: 'داخل صنعاء', child: Text('داخل صنعاء')),
-                                  DropdownMenuItem(value: 'محافظات', child: Text('محافظات / شحن')),
-                                ],
+                                value: _governorate,
+                                decoration: const InputDecoration(labelText: 'المحافظة'),
+                                items: _governorates.map((g) => DropdownMenuItem(value: g, child: Text(g))).toList(),
                                 onChanged: (v) {
                                   if (v == null) return;
                                   setState(() {
-                                    _deliveryType = v;
-                                    if (v == 'داخل صنعاء') _governorate = 'صنعاء';
+                                    _governorate = v;
+                                    _deliveryType = v == 'صنعاء' ? 'داخل صنعاء' : 'محافظات';
                                   });
                                 },
                               ),
@@ -331,10 +447,7 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                           decoration: const InputDecoration(labelText: 'إسناد لمندوب (اختياري)'),
                           items: [
                             const DropdownMenuItem<int?>(value: null, child: Text('بدون مندوب حالياً')),
-                            ..._drivers.map((d) => DropdownMenuItem<int?>(
-                                  value: Fmt.toInt(d['id']),
-                                  child: Text((d['name'] ?? '').toString()),
-                                )),
+                            ..._drivers.map((d) => DropdownMenuItem<int?>(value: Fmt.toInt(d['id']), child: Text((d['name'] ?? '').toString()))),
                           ],
                           onChanged: (v) => setState(() => _driverId = v),
                         ),
@@ -349,7 +462,7 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        const Text('المنتجات', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 15)),
+                        Text('الأصناف (${_items.length})', style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 15)),
                         const SizedBox(height: 10),
                         Row(
                           children: [
@@ -357,24 +470,18 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                               child: TextField(
                                 controller: _searchCtrl,
                                 onChanged: (_) => setState(() {}),
-                                decoration: const InputDecoration(
-                                  hintText: 'ابحث لإضافة منتج...',
-                                  prefixIcon: Icon(Icons.search),
-                                ),
+                                decoration: const InputDecoration(hintText: 'ابحث باسم الصنف أو الباركود...', prefixIcon: Icon(Icons.search)),
                               ),
                             ),
                             const SizedBox(width: 8),
-                            IconButton.filled(
-                              onPressed: _scanBarcode,
-                              icon: const Icon(Icons.qr_code_scanner),
-                            ),
+                            IconButton.filled(onPressed: _scanBarcode, icon: const Icon(Icons.qr_code_scanner)),
                           ],
                         ),
                         if (filtered.isNotEmpty)
                           ...filtered.map((p) => ListTile(
                                 dense: true,
-                                title: Text((p['name'] ?? '').toString()),
-                                subtitle: Text('السعر: ${Fmt.money(p['sale_price'] ?? p['price'])}'),
+                                title: Text((p['name'] ?? '').toString(), style: const TextStyle(fontWeight: FontWeight.w700)),
+                                subtitle: Text('السعر: ${Fmt.money(p['sale_price'] ?? p['price'])} • متاح: ${Fmt.money(p['stock_quantity'])}'),
                                 trailing: const Icon(Icons.add_circle, color: AppTheme.primary),
                                 onTap: () {
                                   _addProduct(p);
@@ -424,15 +531,15 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        const Text('الدفع والملاحظات', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 15)),
+                        const Text('الدفع والخصومات', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 15)),
                         const SizedBox(height: 10),
                         DropdownButtonFormField<String>(
                           value: _paymentMethod,
                           decoration: const InputDecoration(labelText: 'طريقة الدفع'),
                           items: const [
-                            DropdownMenuItem(value: 'عند الاستلام', child: Text('عند الاستلام')),
-                            DropdownMenuItem(value: 'مدفوع مسبقاً (محفظة)', child: Text('مدفوع مسبقاً (محفظة)')),
-                            DropdownMenuItem(value: 'مدفوع مسبقاً (مختلط)', child: Text('مختلط (محفظة مسبق + باقي عند الاستلام)')),
+                            DropdownMenuItem(value: 'عند الاستلام', child: Text('عند الاستلام (COD)')),
+                            DropdownMenuItem(value: 'مدفوع مسبقاً (محفظة)', child: Text('مدفوع مسبقاً بالكامل (محفظة)')),
+                            DropdownMenuItem(value: 'مدفوع مسبقاً (مختلط)', child: Text('مختلط (مسبق + باقي عند الاستلام)')),
                           ],
                           onChanged: (v) => setState(() => _paymentMethod = v ?? 'عند الاستلام'),
                         ),
@@ -442,40 +549,91 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                             value: _walletId,
                             decoration: const InputDecoration(labelText: 'المحفظة المستلمة'),
                             items: _wallets
-                                .map((w) => DropdownMenuItem<int?>(
-                                      value: Fmt.toInt(w['id']),
-                                      child: Text((w['name'] ?? '').toString()),
-                                    ))
+                                .map((w) => DropdownMenuItem<int?>(value: Fmt.toInt(w['id']), child: Text((w['name'] ?? '').toString())))
                                 .toList(),
                             onChanged: (v) => setState(() => _walletId = v),
                           ),
                         ],
                         if (_paymentMethod == 'مدفوع مسبقاً (مختلط)') ...[
                           const SizedBox(height: 10),
-                          TextField(
-                            controller: _prepaidAmountCtrl,
-                            keyboardType: TextInputType.number,
-                            decoration: const InputDecoration(labelText: 'المبلغ المدفوع مسبقاً بالمحفظة'),
+                          Row(
+                            children: [
+                              Expanded(
+                                child: TextField(
+                                  controller: _prepaidWalletCtrl,
+                                  keyboardType: TextInputType.number,
+                                  onChanged: (_) => setState(() {}),
+                                  decoration: const InputDecoration(labelText: 'مسبق محفظة'),
+                                ),
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: TextField(
+                                  controller: _prepaidCashCtrl,
+                                  keyboardType: TextInputType.number,
+                                  onChanged: (_) => setState(() {}),
+                                  decoration: const InputDecoration(labelText: 'مسبق نقداً'),
+                                ),
+                              ),
+                            ],
                           ),
                         ],
                         const SizedBox(height: 10),
-                        TextField(
-                          controller: _discountCtrl,
-                          keyboardType: TextInputType.number,
-                          onChanged: (_) => setState(() {}),
-                          decoration: const InputDecoration(labelText: 'خصم ثابت (اختياري)'),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: TextField(
+                                controller: _discountCtrl,
+                                keyboardType: TextInputType.number,
+                                onChanged: (_) => setState(() {}),
+                                decoration: const InputDecoration(labelText: 'خصم ثابت'),
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: TextField(
+                                controller: _couponCtrl,
+                                decoration: const InputDecoration(labelText: 'كود كوبون'),
+                              ),
+                            ),
+                          ],
                         ),
                         const SizedBox(height: 10),
-                        TextField(
-                          controller: _notesCtrl,
-                          maxLines: 2,
-                          decoration: const InputDecoration(labelText: 'ملاحظات الطلب'),
+                        TextField(controller: _notesCtrl, maxLines: 2, decoration: const InputDecoration(labelText: 'ملاحظات الطلب')),
+                        const SizedBox(height: 12),
+                        Container(
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
+                            color: AppTheme.primary.withOpacity(0.08),
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: Column(
+                            children: [
+                              Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
+                                const Text('إجمالي الطلب:'),
+                                Text(Fmt.money(_grandTotal), style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 16)),
+                              ]),
+                              if (_prepaidTotal > 0) ...[
+                                const SizedBox(height: 4),
+                                Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
+                                  const Text('المدفوع مسبقاً:', style: TextStyle(color: AppTheme.success)),
+                                  Text(Fmt.money(_prepaidTotal), style: const TextStyle(color: AppTheme.success, fontWeight: FontWeight.w800)),
+                                ]),
+                              ],
+                              const SizedBox(height: 4),
+                              Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
+                                const Text('المتبقي عند الاستلام:', style: TextStyle(fontWeight: FontWeight.w700)),
+                                Text(Fmt.money(_codRemaining),
+                                    style: const TextStyle(color: AppTheme.primary, fontWeight: FontWeight.w900, fontSize: 16)),
+                              ]),
+                            ],
+                          ),
                         ),
                       ],
                     ),
                   ),
                 ),
-                const SizedBox(height: 16),
+                const SizedBox(height: 14),
                 ElevatedButton.icon(
                   onPressed: _submitting ? null : _submitOrder,
                   icon: _submitting

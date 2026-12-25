@@ -1,7 +1,7 @@
 name: ibn_mukhtar_pos_app
-description: تطبيق أندرويد أصلي لنظام ابن المختار المحاسبي ونقاط البيع عبر Cloudflare Tunnel.
+description: تطبيق إدارة لمسات منزلية الأصلي للنظام المحاسبي ونقاط البيع عبر Cloudflare Tunnel.
 publish_to: 'none'
-version: 1.0.0+1
+version: 3.0.0+3
 
 environment:
   sdk: '>=3.3.0 <4.0.0'
@@ -15,6 +15,11 @@ dependencies:
   shared_preferences: ^2.3.2
   flutter_secure_storage: ^9.2.2
   mobile_scanner: ^5.2.3
+  permission_handler: ^11.3.1
+  flutter_local_notifications: ^18.0.1
+  url_launcher: ^6.3.1
+  pdf: ^3.11.1
+  printing: ^5.13.4
   intl: any
 
 dev_dependencies:
@@ -25,4 +30,5 @@ dev_dependencies:
 flutter:
   uses-material-design: true
   assets:
-    - assets/
+    - assets/icon.png
+    - assets/fonts/

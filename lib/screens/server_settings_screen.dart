@@ -50,7 +50,7 @@ class _ServerSettingsScreenState extends State<ServerSettingsScreen> {
       final res = await ApiClient.instance.checkHealth(customBaseUrl: target);
       setState(() {
         _statusOk = true;
-        _statusMsg = 'الاتصال ناجح ✓ — قاعدة البيانات جاهزة (${res['latencyMs']}ms)';
+        _statusMsg = 'الاتصال ناجح ✓ — قاعدة البيانات متصلة (${res['latencyMs']}ms)';
       });
     } catch (e) {
       setState(() {
@@ -70,7 +70,7 @@ class _ServerSettingsScreenState extends State<ServerSettingsScreen> {
     );
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('تم حفظ إعدادات الاتصال بنجاح')),
+      const SnackBar(content: Text('تم حفظ إعدادات الاتصال'), backgroundColor: AppTheme.success),
     );
     Navigator.of(context).pop(true);
   }
@@ -78,7 +78,7 @@ class _ServerSettingsScreenState extends State<ServerSettingsScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('إعدادات رابط الخادم')),
+      appBar: AppBar(title: const Text('إعدادات الاتصال بالخادم')),
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
@@ -88,26 +88,18 @@ class _ServerSettingsScreenState extends State<ServerSettingsScreen> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  const Text(
-                    'وضع الاتصال النشط',
-                    style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
-                  ),
+                  const Text('وضع الاتصال النشط', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800)),
                   const SizedBox(height: 10),
-                  SegmentedButton<bool>(
-                    segments: const [
-                      ButtonSegment(
-                        value: false,
-                        label: Text('قناة Cloudflare'),
-                        icon: Icon(Icons.cloud_outlined),
-                      ),
-                      ButtonSegment(
-                        value: true,
-                        label: Text('الشبكة المحلية LAN'),
-                        icon: Icon(Icons.wifi),
-                      ),
-                    ],
-                    selected: {_useLan},
-                    onSelectionChanged: (s) => setState(() => _useLan = s.first),
+                  SizedBox(
+                    width: double.infinity,
+                    child: SegmentedButton<bool>(
+                      segments: const [
+                        ButtonSegment(value: false, label: Text('قناة Cloudflare'), icon: Icon(Icons.cloud_outlined)),
+                        ButtonSegment(value: true, label: Text('شبكة محلية LAN'), icon: Icon(Icons.wifi)),
+                      ],
+                      selected: {_useLan},
+                      onSelectionChanged: (s) => setState(() => _useLan = s.first),
+                    ),
                   ),
                 ],
               ),
@@ -120,32 +112,26 @@ class _ServerSettingsScreenState extends State<ServerSettingsScreen> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  const Text(
-                    'رابط قناة Cloudflare Tunnel الثابت',
-                    style: TextStyle(fontWeight: FontWeight.w700),
-                  ),
+                  const Text('رابط قناة Cloudflare الثابت', style: TextStyle(fontWeight: FontWeight.w700)),
                   const SizedBox(height: 8),
                   TextField(
                     controller: _tunnelCtrl,
                     textDirection: TextDirection.ltr,
                     keyboardType: TextInputType.url,
                     decoration: const InputDecoration(
-                      hintText: 'https://pos.ibnalmukhtar.com',
+                      hintText: 'https://cashier.ibnalmukhtar.com',
                       prefixIcon: Icon(Icons.link),
                     ),
                   ),
                   const SizedBox(height: 16),
-                  const Text(
-                    'رابط الشبكة المحلية الاحتياطي (داخل المحل)',
-                    style: TextStyle(fontWeight: FontWeight.w700),
-                  ),
+                  const Text('رابط الشبكة المحلية (داخل المحل)', style: TextStyle(fontWeight: FontWeight.w700)),
                   const SizedBox(height: 8),
                   TextField(
                     controller: _lanCtrl,
                     textDirection: TextDirection.ltr,
                     keyboardType: TextInputType.url,
                     decoration: const InputDecoration(
-                      hintText: 'http://192.168.1.100:3000',
+                      hintText: 'http://192.168.1.102:3000',
                       prefixIcon: Icon(Icons.router_outlined),
                     ),
                   ),
@@ -158,18 +144,13 @@ class _ServerSettingsScreenState extends State<ServerSettingsScreen> {
             Container(
               padding: const EdgeInsets.all(12),
               decoration: BoxDecoration(
-                color: _statusOk ? Colors.green.shade50 : Colors.red.shade50,
+                color: (_statusOk ? AppTheme.success : AppTheme.danger).withOpacity(0.1),
                 borderRadius: BorderRadius.circular(12),
-                border: Border.all(
-                  color: _statusOk ? AppTheme.success : AppTheme.danger,
-                ),
+                border: Border.all(color: _statusOk ? AppTheme.success : AppTheme.danger),
               ),
               child: Text(
                 _statusMsg!,
-                style: TextStyle(
-                  color: _statusOk ? AppTheme.success : AppTheme.danger,
-                  fontWeight: FontWeight.w600,
-                ),
+                style: TextStyle(color: _statusOk ? AppTheme.success : AppTheme.danger, fontWeight: FontWeight.w700),
               ),
             ),
           ],
@@ -180,11 +161,7 @@ class _ServerSettingsScreenState extends State<ServerSettingsScreen> {
                 child: OutlinedButton.icon(
                   onPressed: _testing ? null : _testConnection,
                   icon: _testing
-                      ? const SizedBox(
-                          width: 18,
-                          height: 18,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
+                      ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
                       : const Icon(Icons.network_check),
                   label: const Text('فحص الاتصال'),
                 ),

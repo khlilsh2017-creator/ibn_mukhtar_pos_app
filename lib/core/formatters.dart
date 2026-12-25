@@ -34,11 +34,12 @@ class Fmt {
     }
   }
 
-  static String todayIso() {
-    return DateFormat('yyyy-MM-dd').format(DateTime.now());
-  }
+  static String todayIso() => DateFormat('yyyy-MM-dd').format(DateTime.now());
 
-  static String normalizePhone(String raw) {
+  static String daysAgoIso(int days) =>
+      DateFormat('yyyy-MM-dd').format(DateTime.now().subtract(Duration(days: days)));
+
+  static String normalizeDigits(String raw) {
     const arabicDigits = '٠١٢٣٤٥٦٧٨٩';
     const persianDigits = '۰۱۲۳۴۵۶۷۸۹';
     final buf = StringBuffer();
@@ -49,10 +50,14 @@ class Fmt {
         buf.write(a);
       } else if (p >= 0) {
         buf.write(p);
-      } else if (RegExp(r'[0-9]').hasMatch(ch)) {
+      } else {
         buf.write(ch);
       }
     }
     return buf.toString();
+  }
+
+  static String normalizePhone(String raw) {
+    return normalizeDigits(raw).replaceAll(RegExp(r'[^0-9]'), '');
   }
 }

@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import '../core/api_client.dart';
+import '../core/notification_service.dart';
 import 'add_order_screen.dart';
 import 'cash_wallets_screen.dart';
 import 'expenses_screen.dart';
@@ -7,6 +8,7 @@ import 'home_screen.dart';
 import 'login_screen.dart';
 import 'orders_screen.dart';
 import 'sale_screen.dart';
+import 'suppliers_screen.dart';
 
 class MainShell extends StatefulWidget {
   const MainShell({super.key});
@@ -18,45 +20,55 @@ class MainShell extends StatefulWidget {
 class _MainShellState extends State<MainShell> {
   int _index = 0;
 
+  @override
+  void initState() {
+    super.initState();
+    NotificationService.instance.startPolling();
+  }
+
+  @override
+  void dispose() {
+    NotificationService.instance.stopPolling();
+    super.dispose();
+  }
+
   Future<void> _logout() async {
+    NotificationService.instance.stopPolling();
     await ApiClient.instance.logout();
     if (!mounted) return;
-    Navigator.of(context).pushReplacement(
-      MaterialPageRoute(builder: (_) => const LoginScreen()),
-    );
+    Navigator.of(context).pushReplacement(MaterialPageRoute(builder: (_) => const LoginScreen()));
   }
 
   void _openAddOrder() {
-    Navigator.of(context).push(
-      MaterialPageRoute(builder: (_) => const AddOrderScreen()),
-    );
+    Navigator.of(context).push(MaterialPageRoute(builder: (_) => const AddOrderScreen()));
   }
 
   @override
   Widget build(BuildContext context) {
     final pages = [
-      HomeScreen(
-        onNavigateTab: (i) => setState(() => _index = i),
-        onOpenAddOrder: _openAddOrder,
-        onLogout: _logout,
-      ),
+      HomeScreen(onNavigateTab: (i) => setState(() => _index = i), onOpenAddOrder: _openAddOrder, onLogout: _logout),
       const SaleScreen(),
       const OrdersScreen(),
       const ExpensesScreen(),
       const CashWalletsScreen(),
+      const SuppliersScreen(),
     ];
 
     return Scaffold(
       body: IndexedStack(index: _index, children: pages),
-      bottomNavigationBar: NavigationBar(
-        selectedIndex: _index,
-        onDestinationSelected: (i) => setState(() => _index = i),
-        destinations: const [
-          NavigationDestination(icon: Icon(Icons.dashboard_outlined), selectedIcon: Icon(Icons.dashboard), label: 'الرئيسية'),
-          NavigationDestination(icon: Icon(Icons.point_of_sale_outlined), selectedIcon: Icon(Icons.point_of_sale), label: 'البيع'),
-          NavigationDestination(icon: Icon(Icons.local_shipping_outlined), selectedIcon: Icon(Icons.local_shipping), label: 'الطلبات'),
-          NavigationDestination(icon: Icon(Icons.receipt_long_outlined), selectedIcon: Icon(Icons.receipt_long), label: 'المصروفات'),
-          NavigationDestination(icon: Icon(Icons.account_balance_wallet_outlined), selectedIcon: Icon(Icons.account_balance_wallet), label: 'الصندوق'),
+      bottomNavigationBar: BottomNavigationBar(
+        currentIndex: _index,
+        type: BottomNavigationBarType.fixed,
+        selectedFontSize: 11,
+        unselectedFontSize: 10.5,
+        onTap: (i) => setState(() => _index = i),
+        items: const [
+          BottomNavigationBarItem(icon: Icon(Icons.dashboard_outlined), activeIcon: Icon(Icons.dashboard), label: 'الرئيسية'),
+          BottomNavigationBarItem(icon: Icon(Icons.point_of_sale_outlined), activeIcon: Icon(Icons.point_of_sale), label: 'البيع'),
+          BottomNavigationBarItem(icon: Icon(Icons.local_shipping_outlined), activeIcon: Icon(Icons.local_shipping), label: 'الطلبات'),
+          BottomNavigationBarItem(icon: Icon(Icons.receipt_long_outlined), activeIcon: Icon(Icons.receipt_long), label: 'المصروفات'),
+          BottomNavigationBarItem(icon: Icon(Icons.account_balance_wallet_outlined), activeIcon: Icon(Icons.account_balance_wallet), label: 'الصندوق'),
+          BottomNavigationBarItem(icon: Icon(Icons.store_mall_directory_outlined), activeIcon: Icon(Icons.store_mall_directory), label: 'الموردين'),
         ],
       ),
     );

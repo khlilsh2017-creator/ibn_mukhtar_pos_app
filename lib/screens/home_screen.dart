@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 import '../core/api_client.dart';
 import '../core/app_theme.dart';
 import '../core/formatters.dart';
+import '../core/notification_service.dart';
+import '../widgets/notifications_sheet.dart';
 import 'server_settings_screen.dart';
 
 class HomeScreen extends StatefulWidget {
@@ -31,7 +33,9 @@ class _HomeScreenState extends State<HomeScreen> {
   double _todayExpensesTotal = 0;
   int _activeOnlineOrders = 0;
   int _newOnlineOrders = 0;
-  int _productsCount = 0;
+  int _shortagesCount = 0;
+  String _shiftLabel = 'غير محددة';
+  String _syncLabel = 'متصل';
 
   @override
   void initState() {
@@ -46,6 +50,7 @@ class _HomeScreenState extends State<HomeScreen> {
     });
     final api = ApiClient.instance;
     final today = Fmt.todayIso();
+    NotificationService.instance.refresh(silent: true);
     try {
       final results = await Future.wait([
         api.get('/sales', query: {'from': today, 'to': today, 'limit': 200, 'exclude_online': 1}).catchError((_) => []),
@@ -53,7 +58,9 @@ class _HomeScreenState extends State<HomeScreen> {
         api.get('/wallets').catchError((_) => []),
         api.get('/online-orders', query: {'page': 1, 'limit': 100}).catchError((_) => []),
         api.get('/expenses', query: {'from': today, 'to': today, 'status': 'active', 'limit': 100}).catchError((_) => []),
-        api.get('/products', query: {'limit': 1, 'page': 1}).catchError((_) => {}),
+        api.get('/shifts/current').catchError((_) => {}),
+        api.get('/api/sync/status').catchError((_) => {}),
+        api.get('/api/shortages/by-supplier').catchError((_) => {}),
       ]);
 
       final salesList = ApiClient.extractList(results[0]);
@@ -108,10 +115,30 @@ class _HomeScreenState extends State<HomeScreen> {
         }
       }
 
-      int prodTotal = 0;
-      final prodRes = results[5];
-      if (prodRes is Map) {
-        prodTotal = Fmt.toInt(prodRes['total'] ?? prodRes['count']);
+      String shiftTxt = 'لا توجد وردية مفتوحة';
+      final shiftRes = results[5];
+      if (shiftRes is Map && (shiftRes['shift'] is Map || shiftRes['id'] != null)) {
+        final sh = shiftRes['shift'] is Map ? shiftRes['shift'] : shiftRes;
+        shiftTxt = 'وردية #${sh['id'] ?? ''} مفتوحة';
+      }
+
+      String syncTxt = ApiClient.instance.useLan ? 'اتصال LAN' : 'قناة Cloudflare';
+      final syncRes = results[6];
+      if (syncRes is Map && syncRes['last_sync_at'] != null) {
+        syncTxt = 'آخر مزامنة: ${Fmt.dateShort(syncRes['last_sync_at']).split(' ').last}';
+      }
+
+      int shortCount = 0;
+      final shortRes = results[7];
+      if (shortRes is Map) {
+        shortCount = Fmt.toInt(shortRes['total_items'] ?? shortRes['count']);
+        if (shortCount == 0 && shortRes['suppliers'] is List) {
+          for (final sup in shortRes['suppliers']) {
+            if (sup is Map && sup['items'] is List) {
+              shortCount += (sup['items'] as List).length;
+            }
+          }
+        }
       }
 
       if (!mounted) return;
@@ -123,7 +150,9 @@ class _HomeScreenState extends State<HomeScreen> {
         _activeOnlineOrders = activeOrd;
         _newOnlineOrders = newOrd;
         _todayExpensesTotal = expSum;
-        _productsCount = prodTotal;
+        _shiftLabel = shiftTxt;
+        _syncLabel = syncTxt;
+        _shortagesCount = shortCount;
         _loading = false;
       });
     } catch (e) {
@@ -139,178 +168,262 @@ class _HomeScreenState extends State<HomeScreen> {
   Widget build(BuildContext context) {
     final user = ApiClient.instance.currentUser;
     final displayName = (user?['name'] ?? user?['username'] ?? 'المستخدم').toString();
-    final isLan = ApiClient.instance.useLan;
 
     return Scaffold(
-      appBar: AppBar(
-        title: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Text('ابن المختار POS'),
-            Text(
-              'مرحباً $displayName • ${isLan ? "شبكة محلية" : "Cloudflare"}',
-              style: const TextStyle(fontSize: 11, color: Colors.white70),
-            ),
-          ],
-        ),
-        actions: [
-          IconButton(
-            tooltip: 'إعدادات الاتصال',
-            icon: const Icon(Icons.settings_ethernet),
-            onPressed: () async {
-              final changed = await Navigator.of(context).push<bool>(
-                MaterialPageRoute(builder: (_) => const ServerSettingsScreen()),
-              );
-              if (changed == true) _loadDashboard();
-            },
-          ),
-          IconButton(
-            tooltip: 'تسجيل الخروج',
-            icon: const Icon(Icons.logout),
-            onPressed: widget.onLogout,
-          ),
-        ],
-      ),
       body: RefreshIndicator(
         onRefresh: _loadDashboard,
-        child: ListView(
-          padding: const EdgeInsets.all(14),
-          children: [
-            if (_error != null)
-              Card(
-                color: Colors.red.shade50,
-                child: Padding(
-                  padding: const EdgeInsets.all(12),
-                  child: Text(_error!, style: const TextStyle(color: AppTheme.danger)),
+        child: CustomScrollView(
+          slivers: [
+            SliverToBoxAdapter(
+              child: Container(
+                decoration: const BoxDecoration(
+                  gradient: AppTheme.primaryGradient,
+                  borderRadius: BorderRadius.vertical(bottom: Radius.circular(26)),
+                ),
+                padding: EdgeInsets.fromLTRB(16, MediaQuery.of(context).padding.top + 10, 16, 20),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(12),
+                          child: Image.asset(
+                            'assets/icon.png',
+                            width: 40,
+                            height: 40,
+                            errorBuilder: (_, __, ___) => const CircleAvatar(
+                              backgroundColor: Colors.white24,
+                              child: Icon(Icons.storefront, color: Colors.white),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                'أهلاً، $displayName',
+                                style: const TextStyle(color: Colors.white, fontSize: 17, fontWeight: FontWeight.w800),
+                              ),
+                              Text(
+                                'إدارة لمسات منزلية • ${ApiClient.instance.useLan ? "شبكة محلية" : "Cloudflare"}',
+                                style: const TextStyle(color: Colors.white70, fontSize: 12),
+                              ),
+                            ],
+                          ),
+                        ),
+                        IconTheme(
+                          data: const IconThemeData(color: Colors.white),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const NotificationBellButton(),
+                              IconButton(
+                                tooltip: 'الوضع الليلي/الفاتح',
+                                icon: Icon(ThemeController.instance.isDark ? Icons.light_mode : Icons.dark_mode),
+                                onPressed: () => ThemeController.instance.toggle(),
+                              ),
+                              IconButton(
+                                tooltip: 'إعدادات الاتصال',
+                                icon: const Icon(Icons.settings_ethernet),
+                                onPressed: () async {
+                                  final changed = await Navigator.of(context).push<bool>(
+                                    MaterialPageRoute(builder: (_) => const ServerSettingsScreen()),
+                                  );
+                                  if (changed == true) _loadDashboard();
+                                },
+                              ),
+                              IconButton(
+                                tooltip: 'تسجيل الخروج',
+                                icon: const Icon(Icons.logout),
+                                onPressed: widget.onLogout,
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 14),
+                    Row(
+                      children: [
+                        _pillBadge(Icons.schedule, _shiftLabel),
+                        const SizedBox(width: 8),
+                        _pillBadge(Icons.sync, _syncLabel),
+                      ],
+                    ),
+                    const SizedBox(height: 14),
+                    Container(
+                      padding: const EdgeInsets.all(14),
+                      decoration: BoxDecoration(
+                        color: Colors.white.withOpacity(0.14),
+                        borderRadius: BorderRadius.circular(16),
+                      ),
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              const Text('إجمالي السيولة (صندوق + محافظ)', style: TextStyle(color: Colors.white70, fontSize: 12)),
+                              const SizedBox(height: 4),
+                              Text(
+                                Fmt.money(_cashBaseTotal + _walletsBaseTotal),
+                                style: const TextStyle(color: Colors.white, fontSize: 22, fontWeight: FontWeight.w900),
+                              ),
+                            ],
+                          ),
+                          ElevatedButton.icon(
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: Colors.white,
+                              foregroundColor: AppTheme.primary,
+                              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                            ),
+                            onPressed: () => widget.onNavigateTab(1),
+                            icon: const Icon(Icons.qr_code_scanner, size: 18),
+                            label: const Text('بيع سريع'),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
                 ),
               ),
-            if (_loading)
-              const Padding(
-                padding: EdgeInsets.symmetric(vertical: 28),
-                child: Center(child: CircularProgressIndicator()),
-              )
-            else ...[
-              GridView.count(
-                crossAxisCount: 2,
-                shrinkWrap: true,
-                physics: const NeverScrollableScrollPhysics(),
-                crossAxisSpacing: 10,
-                mainAxisSpacing: 10,
-                childAspectRatio: 1.45,
-                children: [
-                  _kpiCard(
-                    title: 'مبيعات اليوم',
-                    value: Fmt.money(_todaySalesTotal),
-                    subtitle: '$_todaySalesCount فاتورة',
-                    icon: Icons.point_of_sale,
-                    color: AppTheme.primary,
-                    onTap: () => widget.onNavigateTab(1),
-                  ),
-                  _kpiCard(
-                    title: 'طلبات الإنترنت النشطة',
-                    value: '$_activeOnlineOrders',
-                    subtitle: '$_newOnlineOrders طلب جديد',
-                    icon: Icons.local_shipping_outlined,
-                    color: AppTheme.accent,
-                    onTap: () => widget.onNavigateTab(2),
-                  ),
-                  _kpiCard(
-                    title: 'رصيد الصندوق',
-                    value: Fmt.money(_cashBaseTotal),
-                    subtitle: 'إجمالي العملة الأساسية',
-                    icon: Icons.account_balance_wallet_outlined,
-                    color: AppTheme.success,
-                    onTap: () => widget.onNavigateTab(4),
-                  ),
-                  _kpiCard(
-                    title: 'أرصدة المحافظ',
-                    value: Fmt.money(_walletsBaseTotal),
-                    subtitle: 'إجمالي كل المحافظ',
-                    icon: Icons.credit_card,
-                    color: Colors.indigo,
-                    onTap: () => widget.onNavigateTab(4),
-                  ),
-                  _kpiCard(
-                    title: 'مصروفات اليوم',
-                    value: Fmt.money(_todayExpensesTotal),
-                    subtitle: 'المصروفات النشطة',
-                    icon: Icons.receipt_long_outlined,
-                    color: AppTheme.danger,
-                    onTap: () => widget.onNavigateTab(3),
-                  ),
-                  _kpiCard(
-                    title: 'الأصناف المسجلة',
-                    value: _productsCount > 0 ? Fmt.money(_productsCount) : 'متصل',
-                    subtitle: ApiClient.instance.useLan ? 'اتصال محلي' : 'قناة Cloudflare',
-                    icon: Icons.inventory_2_outlined,
-                    color: Colors.teal,
-                    onTap: () => widget.onNavigateTab(1),
-                  ),
-                ],
+            ),
+            SliverPadding(
+              padding: const EdgeInsets.all(14),
+              sliver: SliverList(
+                delegate: SliverChildListDelegate([
+                  if (_error != null)
+                    Card(
+                      color: AppTheme.danger.withOpacity(0.1),
+                      child: Padding(
+                        padding: const EdgeInsets.all(12),
+                        child: Text(_error!, style: const TextStyle(color: AppTheme.danger)),
+                      ),
+                    ),
+                  if (_loading)
+                    const Padding(
+                      padding: EdgeInsets.symmetric(vertical: 28),
+                      child: Center(child: CircularProgressIndicator()),
+                    )
+                  else ...[
+                    GridView.count(
+                      crossAxisCount: 2,
+                      shrinkWrap: true,
+                      physics: const NeverScrollableScrollPhysics(),
+                      crossAxisSpacing: 10,
+                      mainAxisSpacing: 10,
+                      childAspectRatio: 1.42,
+                      children: [
+                        _kpiCard('مبيعات اليوم', Fmt.money(_todaySalesTotal), '$_todaySalesCount فاتورة',
+                            Icons.point_of_sale, AppTheme.primary, () => widget.onNavigateTab(1)),
+                        _kpiCard('طلبات الإنترنت', '$_activeOnlineOrders نشط', '$_newOnlineOrders طلب جديد',
+                            Icons.local_shipping_outlined, AppTheme.warning, () => widget.onNavigateTab(2)),
+                        _kpiCard('رصيد الصندوق', Fmt.money(_cashBaseTotal), 'النقد المتاح',
+                            Icons.payments_outlined, AppTheme.success, () => widget.onNavigateTab(4)),
+                        _kpiCard('أرصدة المحافظ', Fmt.money(_walletsBaseTotal), 'المحافظ والبنوك',
+                            Icons.account_balance_wallet_outlined, AppTheme.purple, () => widget.onNavigateTab(4)),
+                        _kpiCard('مصروفات اليوم', Fmt.money(_todayExpensesTotal), 'المصروفات النشطة',
+                            Icons.receipt_long_outlined, AppTheme.danger, () => widget.onNavigateTab(3)),
+                        _kpiCard('النواقص والتنبيهات', '$_shortagesCount صنف', 'أصناف تحت الحد',
+                            Icons.warning_amber_rounded, AppTheme.accent, () => NotificationsSheet.open(context)),
+                      ],
+                    ),
+                    const SizedBox(height: 16),
+                    ListenableBuilder(
+                      listenable: NotificationService.instance,
+                      builder: (context, _) {
+                        final unread = NotificationService.instance.items.where((e) => !e.isRead).take(3).toList();
+                        if (unread.isEmpty) return const SizedBox.shrink();
+                        return Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: [
+                                const Text('أحدث الإشعارات', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800)),
+                                TextButton(
+                                  onPressed: () => NotificationsSheet.open(context),
+                                  child: const Text('عرض الكل'),
+                                ),
+                              ],
+                            ),
+                            ...unread.map((n) => Card(
+                                  child: ListTile(
+                                    dense: true,
+                                    leading: const CircleAvatar(
+                                      radius: 16,
+                                      backgroundColor: Color(0xFFE0ECFF),
+                                      child: Icon(Icons.notifications_active, size: 16, color: AppTheme.primary),
+                                    ),
+                                    title: Text(n.title, style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13)),
+                                    subtitle: Text(n.body, maxLines: 1, overflow: TextOverflow.ellipsis),
+                                    onTap: () => NotificationsSheet.open(context),
+                                  ),
+                                )),
+                            const SizedBox(height: 12),
+                          ],
+                        );
+                      },
+                    ),
+                    const Text('الوصول السريع للشاشات', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800)),
+                    const SizedBox(height: 10),
+                    GridView.count(
+                      crossAxisCount: 2,
+                      shrinkWrap: true,
+                      physics: const NeverScrollableScrollPhysics(),
+                      crossAxisSpacing: 10,
+                      mainAxisSpacing: 10,
+                      childAspectRatio: 2.15,
+                      children: [
+                        _actionTile(Icons.point_of_sale, AppTheme.primary, 'نقطة البيع', () => widget.onNavigateTab(1)),
+                        _actionTile(Icons.add_shopping_cart, AppTheme.warning, 'طلب إنترنت جديد', widget.onOpenAddOrder),
+                        _actionTile(Icons.local_shipping, AppTheme.purple, 'إدارة الطلبات', () => widget.onNavigateTab(2)),
+                        _actionTile(Icons.receipt_long, AppTheme.danger, 'المصروفات', () => widget.onNavigateTab(3)),
+                        _actionTile(Icons.account_balance, AppTheme.success, 'الصندوق والمحافظ', () => widget.onNavigateTab(4)),
+                        _actionTile(Icons.store_mall_directory_outlined, AppTheme.accent, 'الموردون',
+                            () => widget.onNavigateTab(5)),
+                      ],
+                    ),
+                    const SizedBox(height: 20),
+                  ],
+                ]),
               ),
-              const SizedBox(height: 18),
-              const Text(
-                'الاختصارات السريعة',
-                style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
-              ),
-              const SizedBox(height: 10),
-              _quickAction(
-                icon: Icons.qr_code_scanner,
-                color: AppTheme.primary,
-                title: 'نقطة البيع السريع (مع الكاميرا)',
-                subtitle: 'إنشاء فاتورة بيع ومسح الباركود مباشرة',
-                onTap: () => widget.onNavigateTab(1),
-              ),
-              _quickAction(
-                icon: Icons.add_shopping_cart,
-                color: AppTheme.accent,
-                title: 'إنشاء طلب إنترنت جديد',
-                subtitle: 'تسجيل طلب عميل وتوصيل ودفع مسبق/عند الاستلام',
-                onTap: widget.onOpenAddOrder,
-              ),
-              _quickAction(
-                icon: Icons.list_alt,
-                color: Colors.deepPurple,
-                title: 'إدارة طلبات الإنترنت',
-                subtitle: 'متابعة الحالات وإسناد المناديب والإلغاء',
-                onTap: () => widget.onNavigateTab(2),
-              ),
-              _quickAction(
-                icon: Icons.money_off_csred_outlined,
-                color: AppTheme.danger,
-                title: 'المصروفات اليومية',
-                subtitle: 'تسجيل مصروف تشغيلي أو إداري ومراجعة السجل',
-                onTap: () => widget.onNavigateTab(3),
-              ),
-              _quickAction(
-                icon: Icons.account_balance,
-                color: AppTheme.success,
-                title: 'الصندوق والمحافظ',
-                subtitle: 'الأرصدة، الحركات، والتحويل بين الصندوق والمحافظ',
-                onTap: () => widget.onNavigateTab(4),
-              ),
-            ],
+            ),
           ],
         ),
       ),
     );
   }
 
-  Widget _kpiCard({
-    required String title,
-    required String value,
-    required String subtitle,
-    required IconData icon,
-    required Color color,
-    required VoidCallback onTap,
-  }) {
+  Widget _pillBadge(IconData icon, String label) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+      decoration: BoxDecoration(
+        color: Colors.white.withOpacity(0.18),
+        borderRadius: BorderRadius.circular(999),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, color: Colors.white, size: 14),
+          const SizedBox(width: 5),
+          Text(label, style: const TextStyle(color: Colors.white, fontSize: 11.5, fontWeight: FontWeight.w600)),
+        ],
+      ),
+    );
+  }
+
+  Widget _kpiCard(String title, String value, String sub, IconData icon, Color color, VoidCallback onTap) {
     return InkWell(
-      borderRadius: BorderRadius.circular(14),
+      borderRadius: BorderRadius.circular(16),
       onTap: onTap,
       child: Card(
         margin: EdgeInsets.zero,
         child: Padding(
-          padding: const EdgeInsets.all(12),
+          padding: const EdgeInsets.all(13),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -318,36 +431,21 @@ class _HomeScreenState extends State<HomeScreen> {
               Row(
                 children: [
                   Container(
-                    padding: const EdgeInsets.all(6),
-                    decoration: BoxDecoration(
-                      color: color.withOpacity(0.12),
-                      borderRadius: BorderRadius.circular(8),
-                    ),
+                    padding: const EdgeInsets.all(7),
+                    decoration: BoxDecoration(color: color.withOpacity(0.13), borderRadius: BorderRadius.circular(10)),
                     child: Icon(icon, color: color, size: 18),
                   ),
                   const SizedBox(width: 8),
                   Expanded(
-                    child: Text(
-                      title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(fontSize: 12, color: Colors.grey.shade700, fontWeight: FontWeight.w600),
-                    ),
+                    child: Text(title, maxLines: 1, overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700)),
                   ),
                 ],
               ),
-              Text(
-                value,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(fontSize: 19, fontWeight: FontWeight.w800, color: color),
-              ),
-              Text(
-                subtitle,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(fontSize: 11, color: Colors.grey.shade600),
-              ),
+              Text(value, maxLines: 1, overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 19, fontWeight: FontWeight.w900, color: color)),
+              Text(sub, maxLines: 1, overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 11, color: Colors.grey.shade500)),
             ],
           ),
         ),
@@ -355,23 +453,29 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  Widget _quickAction({
-    required IconData icon,
-    required Color color,
-    required String title,
-    required String subtitle,
-    required VoidCallback onTap,
-  }) {
-    return Card(
-      child: ListTile(
-        leading: CircleAvatar(
-          backgroundColor: color.withOpacity(0.12),
-          child: Icon(icon, color: color),
+  Widget _actionTile(IconData icon, Color color, String title, VoidCallback onTap) {
+    return InkWell(
+      borderRadius: BorderRadius.circular(14),
+      onTap: onTap,
+      child: Card(
+        margin: EdgeInsets.zero,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          child: Row(
+            children: [
+              CircleAvatar(
+                radius: 18,
+                backgroundColor: color.withOpacity(0.13),
+                child: Icon(icon, color: color, size: 19),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(title, maxLines: 1, overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13)),
+              ),
+            ],
+          ),
         ),
-        title: Text(title, style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 14)),
-        subtitle: Text(subtitle, style: const TextStyle(fontSize: 12)),
-        trailing: const Icon(Icons.chevron_left),
-        onTap: onTap,
       ),
     );
   }

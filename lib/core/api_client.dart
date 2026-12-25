@@ -27,8 +27,11 @@ class ApiClient {
 
   final FlutterSecureStorage _secure = const FlutterSecureStorage();
 
-  String _tunnelUrl = '';
-  String _lanUrl = 'http://192.168.1.100:3000';
+  static const String defaultTunnelUrl = 'https://cashier.ibnalmukhtar.com';
+  static const String defaultLanUrl = 'http://192.168.1.102:3000';
+
+  String _tunnelUrl = defaultTunnelUrl;
+  String _lanUrl = defaultLanUrl;
   bool _useLan = false;
   String? _token;
   Map<String, dynamic>? _currentUser;
@@ -59,8 +62,10 @@ class ApiClient {
 
   Future<void> init() async {
     final prefs = await SharedPreferences.getInstance();
-    _tunnelUrl = prefs.getString(_keyTunnelUrl) ?? '';
-    _lanUrl = prefs.getString(_keyLanUrl) ?? 'http://192.168.1.100:3000';
+    final savedTunnel = prefs.getString(_keyTunnelUrl);
+    _tunnelUrl = (savedTunnel != null && savedTunnel.trim().isNotEmpty) ? savedTunnel : defaultTunnelUrl;
+    final savedLan = prefs.getString(_keyLanUrl);
+    _lanUrl = (savedLan != null && savedLan.trim().isNotEmpty) ? savedLan : defaultLanUrl;
     _useLan = prefs.getBool(_keyUseLan) ?? false;
     _token = await _secure.read(key: _keyToken);
     final userStr = await _secure.read(key: _keyUserJson);
@@ -82,12 +87,6 @@ class ApiClient {
     _useLan = useLan;
     await prefs.setString(_keyTunnelUrl, _tunnelUrl);
     await prefs.setString(_keyLanUrl, _lanUrl);
-    await prefs.setBool(_keyUseLan, _useLan);
-  }
-
-  Future<void> setConnectionMode(bool useLan) async {
-    final prefs = await SharedPreferences.getInstance();
-    _useLan = useLan;
     await prefs.setBool(_keyUseLan, _useLan);
   }
 
@@ -126,18 +125,14 @@ class ApiClient {
     if (query == null || query.isEmpty) return uri;
     final qp = <String, String>{};
     query.forEach((k, v) {
-      if (v != null && v.toString().isNotEmpty) {
-        qp[k] = v.toString();
-      }
+      if (v != null && v.toString().isNotEmpty) qp[k] = v.toString();
     });
     return uri.replace(queryParameters: {...uri.queryParameters, ...qp});
   }
 
   Future<Map<String, dynamic>> checkHealth({String? customBaseUrl}) async {
     final base = customBaseUrl != null ? _normalizeBaseUrl(customBaseUrl) : activeBaseUrl;
-    if (base.isEmpty) {
-      throw ApiException(0, 'الرابط فارغ');
-    }
+    if (base.isEmpty) throw ApiException(0, 'الرابط فارغ');
     final sw = Stopwatch()..start();
     try {
       final res = await http
@@ -146,16 +141,9 @@ class ApiClient {
       sw.stop();
       final decoded = _tryDecode(res.body);
       if (res.statusCode >= 200 && res.statusCode < 300) {
-        return {
-          'ok': true,
-          'latencyMs': sw.elapsedMilliseconds,
-          'data': decoded,
-        };
+        return {'ok': true, 'latencyMs': sw.elapsedMilliseconds, 'data': decoded};
       }
-      throw ApiException(
-        res.statusCode,
-        _extractError(decoded, 'فشل الاتصال (${res.statusCode})'),
-      );
+      throw ApiException(res.statusCode, _extractError(decoded, 'فشل الاتصال (${res.statusCode})'));
     } on TimeoutException {
       throw ApiException(408, 'انتهت مهلة الاتصال بالخادم (تأكد أن الجهاز والـ Tunnel يعملان)');
     } catch (e) {
@@ -165,18 +153,12 @@ class ApiClient {
   }
 
   Future<Map<String, dynamic>> login(String username, String password) async {
-    final res = await post(
-      '/auth/login',
-      {'username': username.trim(), 'password': password},
-      withAuth: false,
-    );
+    final res = await post('/auth/login', {'username': username.trim(), 'password': password}, withAuth: false);
     final token = (res['token'] ?? '').toString();
     final user = (res['user'] is Map<String, dynamic>)
         ? (res['user'] as Map<String, dynamic>)
         : <String, dynamic>{'username': username.trim()};
-    if (token.isEmpty) {
-      throw ApiException(500, 'لم يتم استلام رمز الدخول من الخادم');
-    }
+    if (token.isEmpty) throw ApiException(500, 'لم يتم استلام رمز الدخول من الخادم');
     await saveSession(token, user);
     return user;
   }
@@ -184,12 +166,10 @@ class ApiClient {
   Future<dynamic> get(String path, {Map<String, dynamic>? query, bool withAuth = true}) async {
     final uri = _buildUri(path, query);
     try {
-      final res = await http
-          .get(uri, headers: _headers(withAuth: withAuth))
-          .timeout(const Duration(seconds: 25));
+      final res = await http.get(uri, headers: _headers(withAuth: withAuth)).timeout(const Duration(seconds: 25));
       return _handleResponse(res);
     } on TimeoutException {
-      throw ApiException(408, 'انتهت مهلة الطلب، تحقق من سرعة الاتصال');
+      throw ApiException(408, 'انتهت مهلة الطلب، تحقق من الاتصال');
     } catch (e) {
       if (e is ApiException) rethrow;
       throw ApiException(0, 'خطأ في الاتصال بالخادم: $e');
@@ -204,7 +184,7 @@ class ApiClient {
           .timeout(const Duration(seconds: 30));
       return _handleResponse(res);
     } on TimeoutException {
-      throw ApiException(408, 'انتهت مهلة الإرسال، يرجى التحقق قبل إعادة المحاولة');
+      throw ApiException(408, 'انتهت مهلة الإرسال، تحقق قبل إعادة المحاولة');
     } catch (e) {
       if (e is ApiException) rethrow;
       throw ApiException(0, 'خطأ في الاتصال بالخادم: $e');
@@ -228,17 +208,11 @@ class ApiClient {
 
   dynamic _handleResponse(http.Response res) {
     final decoded = _tryDecode(res.body);
-    if (res.statusCode >= 200 && res.statusCode < 300) {
-      return decoded;
-    }
+    if (res.statusCode >= 200 && res.statusCode < 300) return decoded;
     if (res.statusCode == 401) {
       throw ApiException(401, _extractError(decoded, 'انتهت الجلسة، يرجى تسجيل الدخول مجدداً'), decoded);
     }
-    throw ApiException(
-      res.statusCode,
-      _extractError(decoded, 'حدث خطأ في الخادم (${res.statusCode})'),
-      decoded,
-    );
+    throw ApiException(res.statusCode, _extractError(decoded, 'حدث خطأ في الخادم (${res.statusCode})'), decoded);
   }
 
   dynamic _tryDecode(String body) {
@@ -254,16 +228,30 @@ class ApiClient {
     if (decoded is Map) {
       for (final k in ['error', 'message', 'detail']) {
         final v = decoded[k];
-        if (v != null && v.toString().trim().isNotEmpty) {
-          return v.toString().trim();
-        }
+        if (v != null && v.toString().trim().isNotEmpty) return v.toString().trim();
       }
     }
     return fallback;
   }
 
-  /// Helper to unwrap list responses that may come as `[...]` or `{data: [...]}` / `{items: [...]}` / `{orders: [...]}` / `{products: [...]}` / `{expenses: [...]}`
-  static List<Map<String, dynamic>> extractList(dynamic data, [List<String> keys = const ['data', 'items', 'rows', 'products', 'orders', 'expenses', 'wallets', 'customers', 'drivers', 'currencies', 'sales', 'transactions']]) {
+  static List<Map<String, dynamic>> extractList(dynamic data,
+      [List<String> keys = const [
+        'data',
+        'items',
+        'rows',
+        'notifications',
+        'products',
+        'orders',
+        'expenses',
+        'wallets',
+        'customers',
+        'drivers',
+        'currencies',
+        'categories',
+        'sales',
+        'transactions',
+        'suggestions',
+      ]]) {
     if (data is List) {
       return data.whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList();
     }

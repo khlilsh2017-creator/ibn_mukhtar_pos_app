@@ -1,7 +1,10 @@
 import 'package:flutter/material.dart';
+import 'package:url_launcher/url_launcher.dart';
 import '../core/api_client.dart';
 import '../core/app_theme.dart';
 import '../core/formatters.dart';
+import '../core/pdf_invoice_service.dart';
+import '../widgets/notifications_sheet.dart';
 import 'add_order_screen.dart';
 
 class OrdersScreen extends StatefulWidget {
@@ -15,13 +18,14 @@ class _OrdersScreenState extends State<OrdersScreen> {
   final _searchCtrl = TextEditingController();
   bool _loading = true;
   String _statusFilter = '';
+  int? _driverFilter;
   List<Map<String, dynamic>> _orders = [];
   List<Map<String, dynamic>> _drivers = [];
 
   static const _statusOptions = [
     ('', 'الكل'),
     ('جديد', 'جديد'),
-    ('مُسند لمندوب', 'مُسند لمندوب'),
+    ('مُسند لمندوب', 'مُسند'),
     ('قيد التوصيل', 'قيد التوصيل'),
     ('تم التوصيل', 'تم التوصيل'),
     ('ملغي', 'ملغي'),
@@ -46,8 +50,9 @@ class _OrdersScreenState extends State<OrdersScreen> {
       final res = await Future.wait([
         api.get('/online-orders', query: {
           'page': 1,
-          'limit': 60,
+          'limit': 80,
           if (_statusFilter.isNotEmpty) 'status': _statusFilter,
+          if (_driverFilter != null) 'driver_id': _driverFilter,
           if (_searchCtrl.text.trim().isNotEmpty) 'search': _searchCtrl.text.trim(),
         }),
         if (_drivers.isEmpty) api.get('/drivers').catchError((_) => []) else Future.value(_drivers),
@@ -68,9 +73,9 @@ class _OrdersScreenState extends State<OrdersScreen> {
   Color _statusColor(String st) {
     switch (st) {
       case 'جديد':
-        return Colors.blue;
+        return AppTheme.primary;
       case 'مُسند لمندوب':
-        return Colors.indigo;
+        return AppTheme.purple;
       case 'قيد التوصيل':
         return AppTheme.warning;
       case 'تم التوصيل':
@@ -83,34 +88,58 @@ class _OrdersScreenState extends State<OrdersScreen> {
     }
   }
 
+  Future<void> _callPhone(String phone) async {
+    final clean = Fmt.normalizePhone(phone);
+    if (clean.isEmpty) return;
+    await launchUrl(Uri.parse('tel:$clean'));
+  }
+
+  Future<void> _openWhatsApp(String phone) async {
+    var clean = Fmt.normalizePhone(phone);
+    if (clean.isEmpty) return;
+    if (clean.length == 9 && clean.startsWith('7')) clean = '967$clean';
+    await launchUrl(Uri.parse('https://wa.me/$clean'), mode: LaunchMode.externalApplication);
+  }
+
   Future<void> _runOrderAction(Future<dynamic> Function() action, String okMsg) async {
     try {
       await action();
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(okMsg), backgroundColor: AppTheme.success),
-      );
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(okMsg), backgroundColor: AppTheme.success));
       _loadOrders();
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(e.toString()), backgroundColor: AppTheme.danger),
-      );
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.toString()), backgroundColor: AppTheme.danger));
     }
   }
 
-  void _openOrderSheet(Map<String, dynamic> order) {
+  Future<void> _openOrderSheet(Map<String, dynamic> order) async {
     final id = Fmt.toInt(order['id']);
     final status = (order['status'] ?? '').toString().trim();
     int? selectedDriver = order['assigned_driver_id'] != null ? Fmt.toInt(order['assigned_driver_id']) : null;
+    List<Map<String, dynamic>> orderItems = [];
+    bool loadingDetail = true;
 
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
-      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(20))),
+      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(22))),
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setSheetState) {
+          if (loadingDetail) {
+            loadingDetail = false;
+            ApiClient.instance.get('/online-orders/$id', query: {'no_filter': 1}).then((res) {
+              final list = ApiClient.extractList(res, ['items', 'order_items', 'data']);
+              if (ctx.mounted) setSheetState(() => orderItems = list);
+            }).catchError((_) {});
+          }
+
           final isOperational = ['جديد', 'مُسند لمندوب', 'قيد التوصيل'].contains(status);
+          final phone = (order['customer_phone'] ?? '').toString();
+          final total = Fmt.toDouble(order['total_amount']);
+          final paid = Fmt.toDouble(order['paid_amount']);
+          final remaining = (total - paid).clamp(0, double.infinity);
+
           return Padding(
             padding: const EdgeInsets.all(18),
             child: SingleChildScrollView(
@@ -121,28 +150,135 @@ class _OrdersScreenState extends State<OrdersScreen> {
                   Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
-                      Text('طلب #$id', style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
+                      Text('تفاصيل الطلب #$id', style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w900)),
                       Chip(
-                        label: Text(status, style: const TextStyle(color: Colors.white, fontSize: 12)),
+                        label: Text(status, style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w700)),
                         backgroundColor: _statusColor(status),
                       ),
                     ],
                   ),
                   const SizedBox(height: 8),
-                  Text('العميل: ${order['customer_name'] ?? ''}'),
-                  Text('الهاتف: ${order['customer_phone'] ?? ''}'),
-                  if ((order['customer_address'] ?? '').toString().isNotEmpty)
-                    Text('العنوان: ${order['customer_address']}'),
-                  Text('طريقة الدفع: ${order['payment_method'] ?? ''}'),
-                  Text(
-                    'الإجمالي: ${Fmt.money(order['total_amount'])}',
-                    style: const TextStyle(fontWeight: FontWeight.w800, color: AppTheme.primary),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text('${order['customer_name'] ?? ''}', style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 15)),
+                            Text(phone, style: TextStyle(color: Colors.grey.shade600)),
+                            if ((order['customer_address'] ?? '').toString().isNotEmpty)
+                              Text('${order['governorate'] ?? ''} - ${order['customer_address']}', style: const TextStyle(fontSize: 12.5)),
+                          ],
+                        ),
+                      ),
+                      IconButton.filledTonal(
+                        tooltip: 'اتصال',
+                        icon: const Icon(Icons.call, color: AppTheme.primary),
+                        onPressed: () => _callPhone(phone),
+                      ),
+                      const SizedBox(width: 6),
+                      IconButton.filledTonal(
+                        tooltip: 'واتساب',
+                        icon: const Icon(Icons.chat, color: AppTheme.success),
+                        onPressed: () => _openWhatsApp(phone),
+                      ),
+                    ],
                   ),
-                  if ((order['notes'] ?? '').toString().isNotEmpty)
-                    Text('ملاحظات: ${order['notes']}'),
+                  const SizedBox(height: 10),
+                  Container(
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: AppTheme.primary.withOpacity(0.08),
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceAround,
+                      children: [
+                        _miniStat('الإجمالي', Fmt.money(total), AppTheme.primary),
+                        _miniStat('المدفوع', Fmt.money(paid), AppTheme.success),
+                        _miniStat('المتبقي', Fmt.money(remaining), AppTheme.danger),
+                      ],
+                    ),
+                  ),
+                  if (orderItems.isNotEmpty) ...[
+                    const SizedBox(height: 12),
+                    const Text('الأصناف:', style: TextStyle(fontWeight: FontWeight.w800)),
+                    const SizedBox(height: 6),
+                    ...orderItems.map((it) => Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 3),
+                          child: Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              Expanded(child: Text('${it['product_name'] ?? it['name'] ?? ''} × ${Fmt.money(it['quantity'])}')),
+                              Text(Fmt.money(Fmt.toDouble(it['unit_price']) * Fmt.toDouble(it['quantity'])),
+                                  style: const TextStyle(fontWeight: FontWeight.w700)),
+                            ],
+                          ),
+                        )),
+                  ],
+                  if ((order['notes'] ?? '').toString().isNotEmpty) ...[
+                    const SizedBox(height: 8),
+                    Text('ملاحظات: ${order['notes']}', style: const TextStyle(color: AppTheme.warning, fontWeight: FontWeight.w600)),
+                  ],
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: OutlinedButton.icon(
+                          icon: const Icon(Icons.print, size: 18),
+                          label: const Text('طباعة الفاتورة'),
+                          onPressed: () async {
+                            final bytes = await PdfInvoiceService.buildInvoicePdf(
+                              title: 'فاتورة طلب إنترنت',
+                              invoiceNumber: '#$id',
+                              dateStr: Fmt.dateShort(order['created_at']),
+                              customerName: (order['customer_name'] ?? '').toString(),
+                              customerPhone: phone,
+                              customerAddress: '${order['governorate'] ?? ''} - ${order['customer_address'] ?? ''}',
+                              paymentMethod: (order['payment_method'] ?? '').toString(),
+                              items: orderItems,
+                              subTotal: total,
+                              discount: Fmt.toDouble(order['discount']),
+                              deliveryFee: Fmt.toDouble(order['delivery_fee']),
+                              grandTotal: total,
+                              paidAmount: paid,
+                              notes: (order['notes'] ?? '').toString(),
+                            );
+                            await PdfInvoiceService.printPdf(bytes, 'order_$id');
+                          },
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: OutlinedButton.icon(
+                          icon: const Icon(Icons.share, size: 18),
+                          label: const Text('مشاركة PDF'),
+                          onPressed: () async {
+                            final bytes = await PdfInvoiceService.buildInvoicePdf(
+                              title: 'فاتورة طلب إنترنت',
+                              invoiceNumber: '#$id',
+                              dateStr: Fmt.dateShort(order['created_at']),
+                              customerName: (order['customer_name'] ?? '').toString(),
+                              customerPhone: phone,
+                              customerAddress: '${order['governorate'] ?? ''} - ${order['customer_address'] ?? ''}',
+                              paymentMethod: (order['payment_method'] ?? '').toString(),
+                              items: orderItems,
+                              subTotal: total,
+                              discount: Fmt.toDouble(order['discount']),
+                              deliveryFee: Fmt.toDouble(order['delivery_fee']),
+                              grandTotal: total,
+                              paidAmount: paid,
+                              notes: (order['notes'] ?? '').toString(),
+                            );
+                            await PdfInvoiceService.sharePdf(bytes, 'order_$id.pdf');
+                          },
+                        ),
+                      ),
+                    ],
+                  ),
                   const Divider(height: 22),
                   if (isOperational) ...[
-                    const Text('إسناد لمندوب:', style: TextStyle(fontWeight: FontWeight.w700)),
+                    const Text('إسناد / تغيير المندوب:', style: TextStyle(fontWeight: FontWeight.w700)),
                     const SizedBox(height: 8),
                     Row(
                       children: [
@@ -151,10 +287,7 @@ class _OrdersScreenState extends State<OrdersScreen> {
                             value: _drivers.any((d) => Fmt.toInt(d['id']) == selectedDriver) ? selectedDriver : null,
                             decoration: const InputDecoration(labelText: 'اختر المندوب'),
                             items: _drivers
-                                .map((d) => DropdownMenuItem<int?>(
-                                      value: Fmt.toInt(d['id']),
-                                      child: Text((d['name'] ?? '').toString()),
-                                    ))
+                                .map((d) => DropdownMenuItem<int?>(value: Fmt.toInt(d['id']), child: Text((d['name'] ?? '').toString())))
                                 .toList(),
                             onChanged: (v) => setSheetState(() => selectedDriver = v),
                           ),
@@ -258,17 +391,29 @@ class _OrdersScreenState extends State<OrdersScreen> {
     );
   }
 
+  Widget _miniStat(String label, String val, Color color) {
+    return Column(
+      children: [
+        Text(label, style: TextStyle(fontSize: 11, color: Colors.grey.shade600)),
+        const SizedBox(height: 2),
+        Text(val, style: TextStyle(fontSize: 15, fontWeight: FontWeight.w900, color: color)),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    final totalSum = _orders.fold<double>(0, (s, o) => s + Fmt.toDouble(o['total_amount']));
     return Scaffold(
       appBar: AppBar(
         title: const Text('إدارة طلبات الإنترنت'),
         actions: [
           IconButton(icon: const Icon(Icons.refresh), onPressed: _loadOrders),
+          const NotificationBellButton(),
         ],
       ),
       floatingActionButton: FloatingActionButton.extended(
-        backgroundColor: AppTheme.accent,
+        backgroundColor: AppTheme.primary,
         foregroundColor: Colors.white,
         icon: const Icon(Icons.add),
         label: const Text('طلب جديد'),
@@ -282,29 +427,47 @@ class _OrdersScreenState extends State<OrdersScreen> {
       body: Column(
         children: [
           Padding(
-            padding: const EdgeInsets.fromLTRB(12, 12, 12, 6),
-            child: TextField(
-              controller: _searchCtrl,
-              onSubmitted: (_) => _loadOrders(),
-              decoration: InputDecoration(
-                hintText: 'بحث باسم العميل أو الهاتف أو رقم الطلب...',
-                prefixIcon: const Icon(Icons.search),
-                suffixIcon: IconButton(icon: const Icon(Icons.send), onPressed: _loadOrders),
-              ),
+            padding: const EdgeInsets.fromLTRB(12, 10, 12, 6),
+            child: Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: _searchCtrl,
+                    onSubmitted: (_) => _loadOrders(),
+                    decoration: InputDecoration(
+                      hintText: 'بحث باسم العميل أو الهاتف أو رقم الطلب...',
+                      prefixIcon: const Icon(Icons.search),
+                      suffixIcon: IconButton(icon: const Icon(Icons.send), onPressed: _loadOrders),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                PopupMenuButton<int?>(
+                  tooltip: 'فلتر المندوب',
+                  icon: Icon(Icons.delivery_dining, color: _driverFilter != null ? AppTheme.primary : null),
+                  onSelected: (v) {
+                    setState(() => _driverFilter = v == -1 ? null : v);
+                    _loadOrders();
+                  },
+                  itemBuilder: (_) => [
+                    const PopupMenuItem<int?>(value: -1, child: Text('كل المناديب')),
+                    ..._drivers.map((d) => PopupMenuItem<int?>(value: Fmt.toInt(d['id']), child: Text((d['name'] ?? '').toString()))),
+                  ],
+                ),
+              ],
             ),
           ),
           SizedBox(
-            height: 44,
+            height: 42,
             child: ListView(
               scrollDirection: Axis.horizontal,
               padding: const EdgeInsets.symmetric(horizontal: 12),
               children: _statusOptions.map((opt) {
-                final selected = _statusFilter == opt.$1;
                 return Padding(
                   padding: const EdgeInsets.only(left: 6),
                   child: FilterChip(
                     label: Text(opt.$2),
-                    selected: selected,
+                    selected: _statusFilter == opt.$1,
                     onSelected: (_) {
                       setState(() => _statusFilter = opt.$1);
                       _loadOrders();
@@ -314,7 +477,16 @@ class _OrdersScreenState extends State<OrdersScreen> {
               }).toList(),
             ),
           ),
-          const SizedBox(height: 4),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text('العدد: ${_orders.length} طلب', style: TextStyle(fontSize: 12, color: Colors.grey.shade600, fontWeight: FontWeight.w700)),
+                Text('الإجمالي: ${Fmt.money(totalSum)}', style: const TextStyle(fontSize: 13, color: AppTheme.primary, fontWeight: FontWeight.w800)),
+              ],
+            ),
+          ),
           Expanded(
             child: _loading
                 ? const Center(child: CircularProgressIndicator())
@@ -323,39 +495,63 @@ class _OrdersScreenState extends State<OrdersScreen> {
                     child: _orders.isEmpty
                         ? const Center(child: Text('لا توجد طلبات مطابقة'))
                         : ListView.builder(
-                            padding: const EdgeInsets.fromLTRB(12, 4, 12, 80),
+                            padding: const EdgeInsets.fromLTRB(12, 2, 12, 84),
                             itemCount: _orders.length,
                             itemBuilder: (_, i) {
                               final o = _orders[i];
                               final st = (o['status'] ?? '').toString().trim();
+                              final stCol = _statusColor(st);
+                              final total = Fmt.toDouble(o['total_amount']);
+                              final paid = Fmt.toDouble(o['paid_amount']);
+                              final rem = (total - paid).clamp(0, double.infinity);
+
                               return Card(
-                                child: ListTile(
+                                child: InkWell(
+                                  borderRadius: BorderRadius.circular(16),
                                   onTap: () => _openOrderSheet(o),
-                                  title: Row(
-                                    children: [
-                                      Expanded(
-                                        child: Text(
-                                          '#${o['id']} — ${o['customer_name'] ?? ''}',
-                                          style: const TextStyle(fontWeight: FontWeight.w700),
+                                  child: Padding(
+                                    padding: const EdgeInsets.all(13),
+                                    child: Column(
+                                      crossAxisAlignment: CrossAxisAlignment.start,
+                                      children: [
+                                        Row(
+                                          children: [
+                                            Text('#${o['id']}', style: const TextStyle(fontWeight: FontWeight.w900, color: AppTheme.primary)),
+                                            const SizedBox(width: 8),
+                                            Expanded(
+                                              child: Text((o['customer_name'] ?? '').toString(),
+                                                  maxLines: 1, overflow: TextOverflow.ellipsis,
+                                                  style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 15)),
+                                            ),
+                                            Container(
+                                              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+                                              decoration: BoxDecoration(color: stCol.withOpacity(0.14), borderRadius: BorderRadius.circular(999)),
+                                              child: Text(st, style: TextStyle(color: stCol, fontSize: 11, fontWeight: FontWeight.w800)),
+                                            ),
+                                          ],
                                         ),
-                                      ),
-                                      Container(
-                                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                                        decoration: BoxDecoration(
-                                          color: _statusColor(st).withOpacity(0.14),
-                                          borderRadius: BorderRadius.circular(8),
+                                        const SizedBox(height: 6),
+                                        Text(
+                                          '${o['customer_phone'] ?? ''} • ${o['governorate'] ?? ''} ${o['customer_address'] ?? ''}',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(fontSize: 12.5, color: Colors.grey.shade600),
                                         ),
-                                        child: Text(
-                                          st,
-                                          style: TextStyle(color: _statusColor(st), fontSize: 11, fontWeight: FontWeight.w700),
+                                        const SizedBox(height: 6),
+                                        Row(
+                                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                          children: [
+                                            Text('المندوب: ${o['driver_name'] ?? 'غير مسند'}',
+                                                style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+                                            Text(
+                                              rem > 0 && paid > 0
+                                                  ? 'إجمالي ${Fmt.money(total)} • متبقي ${Fmt.money(rem)}'
+                                                  : Fmt.money(total),
+                                              style: const TextStyle(fontWeight: FontWeight.w900, color: AppTheme.primary),
+                                            ),
+                                          ],
                                         ),
-                                      ),
-                                    ],
-                                  ),
-                                  subtitle: Padding(
-                                    padding: const EdgeInsets.only(top: 4),
-                                    child: Text(
-                                      '${o['customer_phone'] ?? ''} • ${o['driver_name'] ?? 'بدون مندوب'} • ${Fmt.money(o['total_amount'])}',
+                                      ],
                                     ),
                                   ),
                                 ),
