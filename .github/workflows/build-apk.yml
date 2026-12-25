@@ -1,0 +1,62 @@
+name: Build Ibn Mukhtar POS APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: Ensure Android platform files
+        run: |
+          if [ ! -f android/gradlew ]; then
+            flutter create . --platforms=android --org com.ibnalmukhtar --project-name ibn_mukhtar_pos_app
+          fi
+
+      - name: Ensure Manifest permissions & cleartext LAN support
+        run: |
+          MANIFEST="android/app/src/main/AndroidManifest.xml"
+          python3 - << 'PY'
+          from pathlib import Path
+          p = Path("android/app/src/main/AndroidManifest.xml")
+          txt = p.read_text(encoding="utf-8")
+          if "android.permission.INTERNET" not in txt:
+              txt = txt.replace("<application", '    <uses-permission android:name="android.permission.INTERNET"/>\n    <application', 1)
+          if "android.permission.CAMERA" not in txt:
+              txt = txt.replace("<application", '    <uses-permission android:name="android.permission.CAMERA"/>\n    <application', 1)
+          if "usesCleartextTraffic" not in txt:
+              txt = txt.replace("<application", '<application android:usesCleartextTraffic="true"', 1)
+          if 'android:label="' in txt:
+              import re
+              txt = re.sub(r'android:label="[^"]*"', 'android:label="ابن المختار POS"', txt, count=1)
+          p.write_text(txt, encoding="utf-8")
+          PY
+
+      - name: Install Flutter dependencies
+        run: flutter pub get
+
+      - name: Build Release APK
+        run: flutter build apk --release
+
+      - name: Upload Release APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ibn-mukhtar-pos-release
+          path: build/app/outputs/flutter-apk/app-release.apk
