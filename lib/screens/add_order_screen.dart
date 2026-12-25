@@ -133,8 +133,7 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
     if (phoneMatch != null) {
       _phoneCtrl.text = phoneMatch.group(1)!;
     }
-    final lines = text.split(RegExp(r'[
-]+')).map((e) => e.trim()).where((e) => e.isNotEmpty).toList();
+    final lines = text.split(RegExp(r'[\r\n]+')).map((e) => e.trim()).where((e) => e.isNotEmpty).toList();
     for (final line in lines) {
       if (_nameCtrl.text.trim().isEmpty && !RegExp(r'\d{7,}').hasMatch(Fmt.normalizeDigits(line))) {
         _nameCtrl.text = line.replaceFirst(RegExp(r'^(الاسم|اسم|العميل)\s*[:\-]?\s*'), '');
