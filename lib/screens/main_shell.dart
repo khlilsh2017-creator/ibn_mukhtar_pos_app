@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import '../core/api_client.dart';
 import '../core/notification_service.dart';
+import '../core/offline_expense_queue.dart';
 import 'add_order_screen.dart';
 import 'cash_wallets_screen.dart';
 import 'expenses_screen.dart';
@@ -24,16 +25,47 @@ class _MainShellState extends State<MainShell> {
   void initState() {
     super.initState();
     NotificationService.instance.startPolling();
+    OfflineExpenseQueue.instance.startAutoSync();
   }
 
   @override
   void dispose() {
     NotificationService.instance.stopPolling();
+    OfflineExpenseQueue.instance.stopAutoSync();
     super.dispose();
   }
 
   Future<void> _logout() async {
+    final pending = OfflineExpenseQueue.instance.pendingCount;
+    if (pending > 0 && mounted) {
+      final choice = await showDialog<String>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('تنبيه: مصروفات غير متزامنة'),
+          content: Text('لديك $pending مصروفات محفوظة محلياً ولم تُرفع للخادم بعد. يُنصح بمزامنتها قبل تسجيل الخروج.'),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, 'cancel'), child: const Text('تراجع')),
+            OutlinedButton(
+              onPressed: () => Navigator.pop(ctx, 'sync'),
+              child: const Text('مزامنة الآن'),
+            ),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(backgroundColor: Colors.red),
+              onPressed: () => Navigator.pop(ctx, 'force'),
+              child: const Text('خروج رغم ذلك'),
+            ),
+          ],
+        ),
+      );
+      if (choice == 'sync') {
+        await OfflineExpenseQueue.instance.syncAll(includeFailed: true);
+        if (OfflineExpenseQueue.instance.pendingCount > 0) return;
+      } else if (choice != 'force') {
+        return;
+      }
+    }
     NotificationService.instance.stopPolling();
+    OfflineExpenseQueue.instance.stopAutoSync();
     await ApiClient.instance.logout();
     if (!mounted) return;
     Navigator.of(context).pushReplacement(MaterialPageRoute(builder: (_) => const LoginScreen()));

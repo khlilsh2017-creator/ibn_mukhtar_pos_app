@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import '../core/api_client.dart';
 import '../core/app_theme.dart';
 import '../core/formatters.dart';
+import '../core/offline_expense_queue.dart';
 import '../widgets/notifications_sheet.dart';
 
 class ExpensesScreen extends StatefulWidget {
@@ -15,6 +16,7 @@ class _ExpensesScreenState extends State<ExpensesScreen> {
   final _searchCtrl = TextEditingController();
   bool _loading = true;
   bool _syncing = false;
+  bool _onlyOffline = false;
   String _statusFilter = 'active';
   String _typeFilter = ''; // '' | operating | ga
   String _datePreset = 'month'; // today | week | month | all
@@ -27,13 +29,63 @@ class _ExpensesScreenState extends State<ExpensesScreen> {
   @override
   void initState() {
     super.initState();
-    _loadData();
+    OfflineExpenseQueue.instance.addListener(_onQueueChanged);
+    _initScreen();
   }
 
   @override
   void dispose() {
+    OfflineExpenseQueue.instance.removeListener(_onQueueChanged);
     _searchCtrl.dispose();
     super.dispose();
+  }
+
+  void _onQueueChanged() {
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _initScreen() async {
+    await _loadData();
+    if (OfflineExpenseQueue.instance.hasPending) {
+      final res = await OfflineExpenseQueue.instance.syncAll(includeFailed: false);
+      if (res.syncedCount > 0 && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('تمت مزامنة ${res.syncedCount} مصروف بنجاح'),
+            backgroundColor: AppTheme.success,
+          ),
+        );
+        _loadData();
+      }
+    }
+  }
+
+  Future<void> _syncPendingNow() async {
+    final res = await OfflineExpenseQueue.instance.syncAll(includeFailed: true);
+    if (!mounted) return;
+    if (res.syncedCount > 0) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('تمت مزامنة ${res.syncedCount} مصروف بنجاح${res.remainingCount > 0 ? " (المتبقي ${res.remainingCount})" : ""}'),
+          backgroundColor: AppTheme.success,
+        ),
+      );
+      await _loadData();
+    } else if (res.failedCount > 0) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('بعض المصروفات رُفضت من الخادم، راجع السبب وعدّلها'),
+          backgroundColor: AppTheme.danger,
+        ),
+      );
+    } else if (res.remainingCount > 0) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('لا يوجد اتصال بالخادم حالياً، ستتم المزامنة تلقائياً عند عودة الشبكة'),
+          backgroundColor: AppTheme.warning,
+        ),
+      );
+    }
   }
 
   Map<String, dynamic> _dateQuery() {
@@ -51,20 +103,22 @@ class _ExpensesScreenState extends State<ExpensesScreen> {
       final cachedWalls = await api.loadCache('wallets_list');
       final cachedCurrs = await api.loadCache('currencies_list');
       final expList = ApiClient.extractList(cachedExp);
-      if (expList.isNotEmpty && mounted) {
+      if (mounted) {
         setState(() {
-          _expenses = expList;
-          _suggestions = ApiClient.extractList(cachedSugg);
+          if (expList.isNotEmpty) _expenses = expList;
+          if (_suggestions.isEmpty) _suggestions = ApiClient.extractList(cachedSugg);
           if (_wallets.isEmpty) _wallets = ApiClient.extractList(cachedWalls);
           if (_currencies.isEmpty) _currencies = ApiClient.extractList(cachedCurrs);
-          _loading = false;
+          if (expList.isNotEmpty || OfflineExpenseQueue.instance.hasPending) {
+            _loading = false;
+          }
           _syncing = true;
         });
       }
     }
     if (mounted) {
       setState(() {
-        if (_expenses.isEmpty) _loading = true;
+        if (_expenses.isEmpty && !OfflineExpenseQueue.instance.hasPending) _loading = true;
         _syncing = true;
       });
     }
@@ -109,7 +163,9 @@ class _ExpensesScreenState extends State<ExpensesScreen> {
         _loading = false;
         _syncing = false;
       });
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('فشل تحديث المصروفات: $e')));
+      if (_expenses.isEmpty && !OfflineExpenseQueue.instance.hasPending) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('فشل تحديث المصروفات: $e')));
+      }
     }
   }
 
@@ -123,7 +179,26 @@ class _ExpensesScreenState extends State<ExpensesScreen> {
     return 'نقداً (الصندوق)';
   }
 
+  String _walletNameById(int? wid) {
+    if (wid == null) return '';
+    final m = _wallets.where((w) => Fmt.toInt(w['id']) == wid);
+    return m.isNotEmpty ? (m.first['name'] ?? '').toString() : '';
+  }
+
+  List<OfflineExpenseItem> get _filteredOffline {
+    final q = _searchCtrl.text.trim().toLowerCase();
+    return OfflineExpenseQueue.instance.items.where((e) {
+      if (_typeFilter.isNotEmpty && e.expenseType != _typeFilter) return false;
+      if (q.isEmpty) return true;
+      return e.name.toLowerCase().contains(q) ||
+          e.note.toLowerCase().contains(q) ||
+          e.walletName.toLowerCase().contains(q) ||
+          e.paymentMethod.toLowerCase().contains(q);
+    }).toList();
+  }
+
   List<Map<String, dynamic>> get _filteredExpenses {
+    if (_onlyOffline) return [];
     final q = _searchCtrl.text.trim().toLowerCase();
     if (q.isEmpty) return _expenses;
     return _expenses.where((e) {
@@ -135,25 +210,60 @@ class _ExpensesScreenState extends State<ExpensesScreen> {
     }).toList();
   }
 
-  void _openAddExpenseSheet({Map<String, dynamic>? existing}) {
-    final isEdit = existing != null;
-    final editId = isEdit ? Fmt.toInt(existing['id']) : 0;
-    final nameCtrl = TextEditingController(text: isEdit ? (existing['name'] ?? '').toString() : '');
-    final amountCtrl = TextEditingController(text: isEdit ? Fmt.toDouble(existing['amount']).toString() : '');
-    final cashCtrl = TextEditingController(text: isEdit && Fmt.toDouble(existing['cash_amount']) > 0 ? Fmt.toDouble(existing['cash_amount']).toString() : '');
-    final walletCtrl = TextEditingController(text: isEdit && Fmt.toDouble(existing['wallet_amount']) > 0 ? Fmt.toDouble(existing['wallet_amount']).toString() : '');
-    final noteCtrl = TextEditingController(text: isEdit ? (existing['note'] ?? existing['notes'] ?? '').toString() : '');
-    String paymentMethod = isEdit ? (existing['payment_method'] ?? 'cash').toString() : 'cash';
+  void _openAddExpenseSheet({Map<String, dynamic>? existing, OfflineExpenseItem? existingOffline}) {
+    final isEditServer = existing != null;
+    final isEditOffline = existingOffline != null;
+    final isEdit = isEditServer || isEditOffline;
+    final editId = isEditServer ? Fmt.toInt(existing['id']) : 0;
+
+    final nameCtrl = TextEditingController(
+      text: isEditOffline ? existingOffline.name : (isEditServer ? (existing['name'] ?? '').toString() : ''),
+    );
+    final amountCtrl = TextEditingController(
+      text: isEditOffline
+          ? existingOffline.amount.toString()
+          : (isEditServer ? Fmt.toDouble(existing['amount']).toString() : ''),
+    );
+    final cashCtrl = TextEditingController(
+      text: isEditOffline && existingOffline.cashAmount > 0
+          ? existingOffline.cashAmount.toString()
+          : (isEditServer && Fmt.toDouble(existing['cash_amount']) > 0 ? Fmt.toDouble(existing['cash_amount']).toString() : ''),
+    );
+    final walletCtrl = TextEditingController(
+      text: isEditOffline && existingOffline.walletAmount > 0
+          ? existingOffline.walletAmount.toString()
+          : (isEditServer && Fmt.toDouble(existing['wallet_amount']) > 0 ? Fmt.toDouble(existing['wallet_amount']).toString() : ''),
+    );
+    final noteCtrl = TextEditingController(
+      text: isEditOffline ? existingOffline.note : (isEditServer ? (existing['note'] ?? existing['notes'] ?? '').toString() : ''),
+    );
+
+    String paymentMethod = isEditOffline
+        ? existingOffline.paymentMethod
+        : (isEditServer ? (existing['payment_method'] ?? 'cash').toString() : 'cash');
     if (!['cash', 'wallet', 'mixed'].contains(paymentMethod)) paymentMethod = 'cash';
-    String expenseType = isEdit ? (existing['expense_type'] ?? 'operating').toString() : 'operating';
+
+    String expenseType = isEditOffline
+        ? existingOffline.expenseType
+        : (isEditServer ? (existing['expense_type'] ?? 'operating').toString() : 'operating');
     if (!['operating', 'ga'].contains(expenseType)) expenseType = 'operating';
+
     String? autoFilledHint;
-    int? walletId = (isEdit && existing['wallet_id'] != null && _wallets.any((w) => Fmt.toInt(w['id']) == Fmt.toInt(existing['wallet_id'])))
-        ? Fmt.toInt(existing['wallet_id'])
+    bool fastOfflineSave = false;
+
+    int? rawWalletId = isEditOffline
+        ? existingOffline.walletId
+        : (isEditServer && existing['wallet_id'] != null ? Fmt.toInt(existing['wallet_id']) : null);
+    int? walletId = (rawWalletId != null && _wallets.any((w) => Fmt.toInt(w['id']) == rawWalletId))
+        ? rawWalletId
         : (_wallets.isNotEmpty ? Fmt.toInt(_wallets.first['id']) : null);
+
+    int? rawCurrId = isEditOffline
+        ? existingOffline.currencyId
+        : (isEditServer && existing['currency_id'] != null ? Fmt.toInt(existing['currency_id']) : null);
     int? currencyId;
-    if (isEdit && existing['currency_id'] != null && _currencies.any((c) => Fmt.toInt(c['id']) == Fmt.toInt(existing['currency_id']))) {
-      currencyId = Fmt.toInt(existing['currency_id']);
+    if (rawCurrId != null && _currencies.any((c) => Fmt.toInt(c['id']) == rawCurrId)) {
+      currencyId = rawCurrId;
     } else {
       for (final c in _currencies) {
         if (Fmt.toInt(c['is_base']) == 1 || Fmt.toDouble(c['rate_to_base']) == 1.0) {
@@ -190,11 +300,7 @@ class _ExpensesScreenState extends State<ExpensesScreen> {
         if (lastType == 'operating' || lastType == 'ga') {
           expenseType = lastType;
         }
-        String resolvedWName = lastWName;
-        if (resolvedWName.isEmpty && walletId != null) {
-          final wMatch = _wallets.where((w) => Fmt.toInt(w['id']) == walletId);
-          if (wMatch.isNotEmpty) resolvedWName = (wMatch.first['name'] ?? '').toString();
-        }
+        final resolvedWName = lastWName.isNotEmpty ? lastWName : _walletNameById(walletId);
         autoFilledHint = 'تم ضبط آخر طريقة دفع تلقائياً: ${_paymentLabel(paymentMethod, resolvedWName)}';
       });
     }
@@ -220,7 +326,27 @@ class _ExpensesScreenState extends State<ExpensesScreen> {
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(isEdit ? 'تعديل المصروف #$editId' : 'تسجيل مصروف جديد', style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w900)),
+                  Text(
+                    isEditOffline
+                        ? 'تعديل مصروف غير متزامن (محلي)'
+                        : (isEditServer ? 'تعديل المصروف #$editId' : 'تسجيل مصروف جديد'),
+                    style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w900),
+                  ),
+                  if (isEditOffline && existingOffline.lastError != null && existingOffline.lastError!.isNotEmpty) ...[
+                    const SizedBox(height: 6),
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(8),
+                      decoration: BoxDecoration(
+                        color: AppTheme.danger.withOpacity(0.10),
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: Text(
+                        'سبب رفض الخادم: ${existingOffline.lastError}',
+                        style: const TextStyle(fontSize: 12, color: AppTheme.danger, fontWeight: FontWeight.w700),
+                      ),
+                    ),
+                  ],
                   const SizedBox(height: 10),
                   TextField(
                     controller: nameCtrl,
@@ -323,21 +449,22 @@ class _ExpensesScreenState extends State<ExpensesScreen> {
                       Expanded(
                         child: TextField(
                           controller: amountCtrl,
-                          keyboardType: TextInputType.number,
+                          keyboardType: const TextInputType.numberWithOptions(decimal: true),
                           decoration: const InputDecoration(labelText: 'المبلغ الإجمالي *'),
                         ),
                       ),
                       const SizedBox(width: 10),
-                      Expanded(
-                        child: DropdownButtonFormField<int?>(
-                          value: currencyId,
-                          decoration: const InputDecoration(labelText: 'العملة'),
-                          items: _currencies
-                              .map((c) => DropdownMenuItem<int?>(value: Fmt.toInt(c['id']), child: Text((c['code'] ?? c['name'] ?? '').toString())))
-                              .toList(),
-                          onChanged: (v) => setSheetState(() => currencyId = v),
+                      if (_currencies.isNotEmpty)
+                        Expanded(
+                          child: DropdownButtonFormField<int?>(
+                            value: currencyId,
+                            decoration: const InputDecoration(labelText: 'العملة'),
+                            items: _currencies
+                                .map((c) => DropdownMenuItem<int?>(value: Fmt.toInt(c['id']), child: Text((c['code'] ?? c['name'] ?? '').toString())))
+                                .toList(),
+                            onChanged: (v) => setSheetState(() => currencyId = v),
+                          ),
                         ),
-                      ),
                     ],
                   ),
                   const SizedBox(height: 10),
@@ -361,7 +488,7 @@ class _ExpensesScreenState extends State<ExpensesScreen> {
                     ],
                     onChanged: (v) => setSheetState(() => paymentMethod = v ?? 'cash'),
                   ),
-                  if (paymentMethod == 'wallet' || paymentMethod == 'mixed') ...[
+                  if ((paymentMethod == 'wallet' || paymentMethod == 'mixed') && _wallets.isNotEmpty) ...[
                     const SizedBox(height: 10),
                     DropdownButtonFormField<int?>(
                       value: walletId,
@@ -396,11 +523,22 @@ class _ExpensesScreenState extends State<ExpensesScreen> {
                   ],
                   const SizedBox(height: 10),
                   TextField(controller: noteCtrl, maxLines: 2, decoration: const InputDecoration(labelText: 'ملاحظات (اختياري)')),
-                  const SizedBox(height: 16),
+                  if (!isEdit) ...[
+                    const SizedBox(height: 6),
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      dense: true,
+                      title: const Text('حفظ سريع محلياً بدون انتظار الشبكة', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700)),
+                      subtitle: const Text('يُحفظ فوراً على جهازك ويُزامن تلقائياً في الخلفية', style: TextStyle(fontSize: 11)),
+                      value: fastOfflineSave,
+                      onChanged: (v) => setSheetState(() => fastOfflineSave = v),
+                    ),
+                  ],
+                  const SizedBox(height: 12),
                   SizedBox(
                     width: double.infinity,
                     child: ElevatedButton.icon(
-                      style: ElevatedButton.styleFrom(backgroundColor: AppTheme.danger),
+                      style: ElevatedButton.styleFrom(backgroundColor: fastOfflineSave ? AppTheme.warning : AppTheme.danger),
                       onPressed: saving
                           ? null
                           : () async {
@@ -412,6 +550,61 @@ class _ExpensesScreenState extends State<ExpensesScreen> {
                                 );
                                 return;
                               }
+                              final wName = _walletNameById(walletId);
+                              final cashAmt = Fmt.toDouble(cashCtrl.text);
+                              final walAmt = Fmt.toDouble(walletCtrl.text);
+
+                              // Mode 1: Edit local offline expense
+                              if (isEditOffline) {
+                                await OfflineExpenseQueue.instance.updateLocal(
+                                  existingOffline.localId,
+                                  name: name,
+                                  amount: amount,
+                                  paymentMethod: paymentMethod,
+                                  expenseType: expenseType,
+                                  currencyId: currencyId,
+                                  walletId: walletId,
+                                  walletName: wName,
+                                  cashAmount: cashAmt,
+                                  walletAmount: walAmt,
+                                  note: noteCtrl.text.trim(),
+                                );
+                                if (!ctx.mounted) return;
+                                Navigator.pop(ctx);
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  const SnackBar(
+                                    content: Text('تم تحديث المصروف المحلي بنجاح'),
+                                    backgroundColor: AppTheme.success,
+                                  ),
+                                );
+                                return;
+                              }
+
+                              // Mode 2: Fast offline save (user toggled)
+                              if (!isEditServer && fastOfflineSave) {
+                                await OfflineExpenseQueue.instance.enqueue(
+                                  name: name,
+                                  amount: amount,
+                                  paymentMethod: paymentMethod,
+                                  expenseType: expenseType,
+                                  currencyId: currencyId,
+                                  walletId: walletId,
+                                  walletName: wName,
+                                  cashAmount: cashAmt,
+                                  walletAmount: walAmt,
+                                  note: noteCtrl.text.trim(),
+                                );
+                                if (!ctx.mounted) return;
+                                Navigator.pop(ctx);
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  const SnackBar(
+                                    content: Text('تم الحفظ محلياً — سيتم المزامنة تلقائياً عند توفر الشبكة'),
+                                    backgroundColor: AppTheme.warning,
+                                  ),
+                                );
+                                return;
+                              }
+
                               setSheetState(() => saving = true);
                               try {
                                 final body = <String, dynamic>{
@@ -422,12 +615,12 @@ class _ExpensesScreenState extends State<ExpensesScreen> {
                                   if (currencyId != null) 'currency_id': currencyId,
                                   if (paymentMethod == 'wallet' || paymentMethod == 'mixed') 'wallet_id': walletId,
                                   if (paymentMethod == 'mixed') ...{
-                                    'cash_amount': Fmt.toDouble(cashCtrl.text),
-                                    'wallet_amount': Fmt.toDouble(walletCtrl.text),
+                                    'cash_amount': cashAmt,
+                                    'wallet_amount': walAmt,
                                   },
                                   'note': noteCtrl.text.trim(),
                                 };
-                                if (isEdit && editId > 0) {
+                                if (isEditServer && editId > 0) {
                                   await ApiClient.instance.put('/expenses/$editId', body);
                                 } else {
                                   await ApiClient.instance.post('/expenses', body);
@@ -436,20 +629,52 @@ class _ExpensesScreenState extends State<ExpensesScreen> {
                                 Navigator.pop(ctx);
                                 ScaffoldMessenger.of(context).showSnackBar(
                                   SnackBar(
-                                    content: Text(isEdit ? 'تم تعديل المصروف بنجاح' : 'تم تسجيل المصروف بنجاح'),
+                                    content: Text(isEditServer ? 'تم تعديل المصروف بنجاح' : 'تم حفظ المصروف ومزامنته بنجاح'),
                                     backgroundColor: AppTheme.success,
                                   ),
                                 );
                                 _loadData();
                               } catch (e) {
+                                // Automatic offline fallback ONLY for new expenses on network/timeout error
+                                if (!isEditServer && OfflineExpenseQueue.isNetworkError(e)) {
+                                  await OfflineExpenseQueue.instance.enqueue(
+                                    name: name,
+                                    amount: amount,
+                                    paymentMethod: paymentMethod,
+                                    expenseType: expenseType,
+                                    currencyId: currencyId,
+                                    walletId: walletId,
+                                    walletName: wName,
+                                    cashAmount: cashAmt,
+                                    walletAmount: walAmt,
+                                    note: noteCtrl.text.trim(),
+                                  );
+                                  if (!ctx.mounted) return;
+                                  Navigator.pop(ctx);
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    const SnackBar(
+                                      content: Text('الشبكة ضعيفة/مقطوعة — تم حفظ المصروف محلياً وسيتم مزامنته تلقائياً'),
+                                      backgroundColor: AppTheme.warning,
+                                    ),
+                                  );
+                                  return;
+                                }
                                 setSheetState(() => saving = false);
                                 ScaffoldMessenger.of(context).showSnackBar(
                                   SnackBar(content: Text('فشل الحفظ: $e'), backgroundColor: AppTheme.danger),
                                 );
                               }
                             },
-                      icon: const Icon(Icons.save_outlined),
-                      label: Text(saving ? 'جاري الحفظ...' : (isEdit ? 'حفظ التعديلات' : 'حفظ المصروف')),
+                      icon: Icon(fastOfflineSave ? Icons.offline_pin_outlined : Icons.save_outlined),
+                      label: Text(
+                        saving
+                            ? 'جاري الحفظ...'
+                            : (isEditOffline
+                                ? 'حفظ التعديل المحلي'
+                                : (isEditServer
+                                    ? 'حفظ التعديلات'
+                                    : (fastOfflineSave ? 'حفظ محلياً الآن' : 'حفظ المصروف'))),
+                      ),
                     ),
                   ),
                 ],
@@ -458,6 +683,30 @@ class _ExpensesScreenState extends State<ExpensesScreen> {
           );
         },
       ),
+    );
+  }
+
+  Future<void> _deleteOfflineExpense(OfflineExpenseItem item) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('حذف مصروف محلي'),
+        content: Text('هل تريد حذف المصروف غير المتزامن "${item.name}" بمبلغ ${Fmt.money(item.amount)} نهائياً من جهازك؟'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('تراجع')),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(backgroundColor: AppTheme.danger),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('حذف نهائي'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    await OfflineExpenseQueue.instance.deleteLocal(item.localId);
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('تم حذف المصروف المحلي'), backgroundColor: AppTheme.success),
     );
   }
 
@@ -504,13 +753,36 @@ class _ExpensesScreenState extends State<ExpensesScreen> {
     }
   }
 
+  Widget _statusPill(String text, Color col, IconData icon) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+      decoration: BoxDecoration(
+        color: col.withOpacity(0.12),
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: col.withOpacity(0.35)),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, size: 11, color: col),
+          const SizedBox(width: 3),
+          Text(text, style: TextStyle(fontSize: 10, fontWeight: FontWeight.w800, color: col)),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    final list = _filteredExpenses;
+    final offlineList = _filteredOffline;
+    final serverList = _filteredExpenses;
+    final allPendingCount = OfflineExpenseQueue.instance.pendingCount;
+    final queueSyncing = OfflineExpenseQueue.instance.isSyncing;
+
     double total = 0;
     double opSum = 0;
     double gaSum = 0;
-    for (final e in list) {
+    for (final e in serverList) {
       if ((e['status'] ?? 'active') == 'cancelled') continue;
       final amt = Fmt.toDouble(e['amount_base'] ?? e['amount']);
       total += amt;
@@ -520,12 +792,30 @@ class _ExpensesScreenState extends State<ExpensesScreen> {
         opSum += amt;
       }
     }
+    for (final o in offlineList) {
+      total += o.amount;
+      if (o.expenseType == 'ga') {
+        gaSum += o.amount;
+      } else {
+        opSum += o.amount;
+      }
+    }
+
+    final totalRowCount = offlineList.length + serverList.length;
 
     return Scaffold(
       appBar: AppBar(
         title: const Text('المصروفات'),
         actions: [
-          IconButton(icon: const Icon(Icons.refresh), onPressed: _loadData),
+          if (allPendingCount > 0)
+            IconButton(
+              tooltip: 'مزامنة المصروفات المعلقة',
+              icon: queueSyncing
+                  ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
+                  : const Icon(Icons.cloud_upload_outlined),
+              onPressed: queueSyncing ? null : _syncPendingNow,
+            ),
+          IconButton(icon: const Icon(Icons.refresh), onPressed: _initScreen),
           const NotificationBellButton(),
         ],
       ),
@@ -534,16 +824,49 @@ class _ExpensesScreenState extends State<ExpensesScreen> {
         foregroundColor: Colors.white,
         icon: const Icon(Icons.add),
         label: const Text('مصروف جديد'),
-        onPressed: _openAddExpenseSheet,
+        onPressed: () => _openAddExpenseSheet(),
       ),
       body: Column(
         children: [
-          if (_syncing) const LinearProgressIndicator(minHeight: 2),
+          if (_syncing || queueSyncing) const LinearProgressIndicator(minHeight: 2),
+          if (allPendingCount > 0)
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              color: AppTheme.warning.withOpacity(0.14),
+              child: Row(
+                children: [
+                  const Icon(Icons.cloud_off, size: 18, color: AppTheme.warning),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      queueSyncing
+                          ? 'جاري مزامنة المصروفات المحلية مع الخادم...'
+                          : 'لديك $allPendingCount مصروف غير متزامن (محفوظ على جهازك)',
+                      style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w800, color: AppTheme.warning),
+                    ),
+                  ),
+                  TextButton.icon(
+                    style: TextButton.styleFrom(
+                      foregroundColor: AppTheme.warning,
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                    ),
+                    onPressed: queueSyncing ? null : _syncPendingNow,
+                    icon: const Icon(Icons.sync, size: 16),
+                    label: const Text('مزامنة الآن', style: TextStyle(fontWeight: FontWeight.w900, fontSize: 12)),
+                  ),
+                ],
+              ),
+            ),
           Padding(
             padding: const EdgeInsets.fromLTRB(12, 10, 12, 4),
             child: Row(
               children: [
-                _summaryChip('الإجمالي', Fmt.money(total), AppTheme.danger),
+                _summaryChip(
+                  offlineList.isNotEmpty ? 'الإجمالي (+${offlineList.length} محلي)' : 'الإجمالي',
+                  Fmt.money(total),
+                  AppTheme.danger,
+                ),
                 const SizedBox(width: 8),
                 _summaryChip('تشغيلي', Fmt.money(opSum), AppTheme.primary),
                 const SizedBox(width: 8),
@@ -584,14 +907,27 @@ class _ExpensesScreenState extends State<ExpensesScreen> {
               scrollDirection: Axis.horizontal,
               padding: const EdgeInsets.symmetric(horizontal: 12),
               children: [
+                if (allPendingCount > 0)
+                  Padding(
+                    padding: const EdgeInsets.only(left: 6),
+                    child: FilterChip(
+                      selectedColor: AppTheme.warning.withOpacity(0.22),
+                      label: Text('غير متزامن ($allPendingCount)', style: const TextStyle(fontWeight: FontWeight.w700)),
+                      selected: _onlyOffline,
+                      onSelected: (v) => setState(() => _onlyOffline = v),
+                    ),
+                  ),
                 for (final d in [('today', 'اليوم'), ('week', 'أسبوع'), ('month', 'شهر'), ('all', 'الكل')])
                   Padding(
                     padding: const EdgeInsets.only(left: 6),
                     child: ChoiceChip(
                       label: Text(d.$2),
-                      selected: _datePreset == d.$1,
+                      selected: !_onlyOffline && _datePreset == d.$1,
                       onSelected: (_) {
-                        setState(() => _datePreset = d.$1);
+                        setState(() {
+                          _onlyOffline = false;
+                          _datePreset = d.$1;
+                        });
                         _loadData();
                       },
                     ),
@@ -613,9 +949,12 @@ class _ExpensesScreenState extends State<ExpensesScreen> {
                   padding: const EdgeInsets.only(left: 6),
                   child: FilterChip(
                     label: const Text('الملغية'),
-                    selected: _statusFilter == 'cancelled',
+                    selected: !_onlyOffline && _statusFilter == 'cancelled',
                     onSelected: (v) {
-                      setState(() => _statusFilter = v ? 'cancelled' : 'active');
+                      setState(() {
+                        _onlyOffline = false;
+                        _statusFilter = v ? 'cancelled' : 'active';
+                      });
                       _loadData();
                     },
                   ),
@@ -625,17 +964,140 @@ class _ExpensesScreenState extends State<ExpensesScreen> {
           ),
           const SizedBox(height: 4),
           Expanded(
-            child: _loading
+            child: _loading && totalRowCount == 0
                 ? const Center(child: CircularProgressIndicator())
                 : RefreshIndicator(
-                    onRefresh: _loadData,
-                    child: list.isEmpty
+                    onRefresh: _initScreen,
+                    child: totalRowCount == 0
                         ? const Center(child: Text('لا توجد مصروفات مطابقة'))
                         : ListView.builder(
                             padding: const EdgeInsets.fromLTRB(12, 2, 12, 84),
-                            itemCount: list.length,
-                            itemBuilder: (_, i) {
-                              final e = list[i];
+                            itemCount: totalRowCount,
+                            itemBuilder: (_, idx) {
+                              // 1. Offline local expenses appear first
+                              if (idx < offlineList.length) {
+                                final o = offlineList[idx];
+                                final isFailed = o.status == 'failed';
+                                final isItemSyncing = o.status == 'syncing';
+                                final borderCol = isFailed
+                                    ? AppTheme.danger
+                                    : (isItemSyncing ? AppTheme.primary : AppTheme.warning);
+                                final pmTxt = _paymentLabel(o.paymentMethod, o.walletName);
+                                return Card(
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(14),
+                                    side: BorderSide(color: borderCol.withOpacity(0.55), width: 1.2),
+                                  ),
+                                  color: borderCol.withOpacity(0.04),
+                                  child: Padding(
+                                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                                    child: Column(
+                                      crossAxisAlignment: CrossAxisAlignment.start,
+                                      children: [
+                                        Row(
+                                          children: [
+                                            CircleAvatar(
+                                              radius: 18,
+                                              backgroundColor: borderCol.withOpacity(0.14),
+                                              child: Icon(
+                                                isFailed
+                                                    ? Icons.error_outline
+                                                    : (isItemSyncing ? Icons.sync : Icons.cloud_off),
+                                                color: borderCol,
+                                                size: 18,
+                                              ),
+                                            ),
+                                            const SizedBox(width: 10),
+                                            Expanded(
+                                              child: Column(
+                                                crossAxisAlignment: CrossAxisAlignment.start,
+                                                children: [
+                                                  Row(
+                                                    children: [
+                                                      Expanded(
+                                                        child: Text(o.name,
+                                                            style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 14)),
+                                                      ),
+                                                      _statusPill(
+                                                        isFailed
+                                                            ? 'فشل الرفع'
+                                                            : (isItemSyncing ? 'جاري المزامنة' : 'غير متزامن'),
+                                                        borderCol,
+                                                        isFailed
+                                                            ? Icons.warning_amber
+                                                            : (isItemSyncing ? Icons.sync : Icons.schedule),
+                                                      ),
+                                                    ],
+                                                  ),
+                                                  const SizedBox(height: 2),
+                                                  Text(
+                                                    '${o.expenseType == 'ga' ? 'إداري' : 'تشغيلي'} • $pmTxt • ${Fmt.dateShort(o.createdAt)}',
+                                                    style: const TextStyle(fontSize: 11.5, color: Colors.grey),
+                                                  ),
+                                                ],
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                        if (isFailed && o.lastError != null && o.lastError!.isNotEmpty) ...[
+                                          const SizedBox(height: 4),
+                                          Text('السبب: ${o.lastError}',
+                                              style: const TextStyle(fontSize: 11.5, color: AppTheme.danger, fontWeight: FontWeight.w700)),
+                                        ],
+                                        const SizedBox(height: 6),
+                                        Row(
+                                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                          children: [
+                                            Text(Fmt.money(o.amount),
+                                                style: TextStyle(fontWeight: FontWeight.w900, fontSize: 15, color: borderCol)),
+                                            Row(
+                                              mainAxisSize: MainAxisSize.min,
+                                              children: [
+                                                TextButton.icon(
+                                                  style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
+                                                  icon: const Icon(Icons.sync, size: 16),
+                                                  label: const Text('مزامنة', style: TextStyle(fontSize: 12)),
+                                                  onPressed: isItemSyncing
+                                                      ? null
+                                                      : () async {
+                                                          final ok = await OfflineExpenseQueue.instance.syncSingle(o.localId);
+                                                          if (ok && mounted) {
+                                                            ScaffoldMessenger.of(context).showSnackBar(
+                                                              const SnackBar(
+                                                                content: Text('تمت مزامنة المصروف بنجاح'),
+                                                                backgroundColor: AppTheme.success,
+                                                              ),
+                                                            );
+                                                            _loadData();
+                                                          }
+                                                        },
+                                                ),
+                                                IconButton(
+                                                  tooltip: 'تعديل محلي',
+                                                  visualDensity: VisualDensity.compact,
+                                                  icon: const Icon(Icons.edit_outlined, size: 18, color: AppTheme.primary),
+                                                  onPressed: isItemSyncing
+                                                      ? null
+                                                      : () => _openAddExpenseSheet(existingOffline: o),
+                                                ),
+                                                IconButton(
+                                                  tooltip: 'حذف محلي',
+                                                  visualDensity: VisualDensity.compact,
+                                                  icon: const Icon(Icons.delete_outline, size: 18, color: AppTheme.danger),
+                                                  onPressed: isItemSyncing ? null : () => _deleteOfflineExpense(o),
+                                                ),
+                                              ],
+                                            ),
+                                          ],
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                );
+                              }
+
+                              // 2. Synced server expenses
+                              final e = serverList[idx - offlineList.length];
                               final id = Fmt.toInt(e['id']);
                               final isCancelled = (e['status'] ?? 'active').toString() == 'cancelled';
                               final isGa = e['expense_type'] == 'ga';
@@ -648,12 +1110,24 @@ class _ExpensesScreenState extends State<ExpensesScreen> {
                                     child: Icon(isGa ? Icons.business_center_outlined : Icons.receipt_long,
                                         color: isGa ? AppTheme.purple : AppTheme.danger, size: 19),
                                   ),
-                                  title: Text(
-                                    (e['name'] ?? '').toString(),
-                                    style: TextStyle(
-                                      fontWeight: FontWeight.w800,
-                                      decoration: isCancelled ? TextDecoration.lineThrough : null,
-                                    ),
+                                  title: Row(
+                                    children: [
+                                      Expanded(
+                                        child: Text(
+                                          (e['name'] ?? '').toString(),
+                                          style: TextStyle(
+                                            fontWeight: FontWeight.w800,
+                                            decoration: isCancelled ? TextDecoration.lineThrough : null,
+                                          ),
+                                        ),
+                                      ),
+                                      const SizedBox(width: 4),
+                                      _statusPill(
+                                        isCancelled ? 'ملغي' : 'تم',
+                                        isCancelled ? Colors.grey : AppTheme.success,
+                                        isCancelled ? Icons.block : Icons.check_circle,
+                                      ),
+                                    ],
                                   ),
                                   subtitle: Text(
                                     '${isGa ? 'إداري' : 'تشغيلي'} • $pmTxt • ${Fmt.dateShort(e['created_at'])}',
@@ -708,7 +1182,7 @@ class _ExpensesScreenState extends State<ExpensesScreen> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text(title, style: TextStyle(fontSize: 11, color: col, fontWeight: FontWeight.w700)),
+            Text(title, style: TextStyle(fontSize: 10.5, color: col, fontWeight: FontWeight.w700), maxLines: 1, overflow: TextOverflow.ellipsis),
             const SizedBox(height: 2),
             Text(val, style: TextStyle(fontSize: 14, color: col, fontWeight: FontWeight.w900), maxLines: 1, overflow: TextOverflow.ellipsis),
           ],

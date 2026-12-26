@@ -5,6 +5,7 @@ import 'package:flutter_localizations/flutter_localizations.dart';
 import 'core/api_client.dart';
 import 'core/app_theme.dart';
 import 'core/notification_service.dart';
+import 'core/offline_expense_queue.dart';
 import 'screens/login_screen.dart';
 import 'screens/main_shell.dart';
 
@@ -17,6 +18,7 @@ Future<void> main() async {
   await ThemeController.instance.init();
   await ApiClient.instance.init();
   await NotificationService.instance.init();
+  await OfflineExpenseQueue.instance.init();
   runApp(const IbnMukhtarPosApp());
 }
 
