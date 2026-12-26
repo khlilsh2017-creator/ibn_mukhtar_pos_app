@@ -97,23 +97,36 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
   }
 
   Future<void> _loadData() async {
-    setState(() => _loading = true);
     final api = ApiClient.instance;
+    if (_products.isEmpty && mounted) {
+      setState(() => _loading = true);
+    }
+    Future<void> loadMeta() async {
+      try {
+        final res = await Future.wait([
+          api.get('/drivers').catchError((_) => []),
+          api.get('/wallets').catchError((_) => []),
+        ]);
+        if (!mounted) return;
+        final walls = ApiClient.extractList(res[1]);
+        setState(() {
+          _drivers = ApiClient.extractList(res[0]);
+          _wallets = walls;
+          if (_walletId == null && walls.isNotEmpty) _walletId = Fmt.toInt(walls.first['id']);
+        });
+      } catch (_) {}
+    }
+    loadMeta();
     try {
-      final res = await Future.wait([
-        api.get('/products', query: {'limit': 3000}),
-        api.get('/drivers').catchError((_) => []),
-        api.get('/wallets').catchError((_) => []),
-      ]);
-      if (!mounted) return;
-      final walls = ApiClient.extractList(res[2]);
-      setState(() {
-        _products = ApiClient.extractList(res[0]);
-        _drivers = ApiClient.extractList(res[1]);
-        _wallets = walls;
-        if (walls.isNotEmpty) _walletId = Fmt.toInt(walls.first['id']);
-        _loading = false;
-      });
+      await api.fetchProductsProgressive(
+        onUpdate: (items, isDone, fromCache) {
+          if (!mounted) return;
+          setState(() {
+            _products = items;
+            if (items.isNotEmpty || isDone) _loading = false;
+          });
+        },
+      );
     } catch (e) {
       if (!mounted) return;
       setState(() => _loading = false);

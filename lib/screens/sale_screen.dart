@@ -53,6 +53,7 @@ class _SaleScreenState extends State<SaleScreen> with SingleTickerProviderStateM
   final _receivedCtrl = TextEditingController();
 
   bool _loadingCatalog = true;
+  bool _syncingProducts = false;
   bool _loadingRecent = false;
   bool _submitting = false;
   bool _gridMode = true;
@@ -98,50 +99,78 @@ class _SaleScreenState extends State<SaleScreen> with SingleTickerProviderStateM
   }
 
   Future<void> _loadInitialData() async {
-    setState(() => _loadingCatalog = true);
     final api = ApiClient.instance;
-    try {
-      final res = await Future.wait([
-        api.get('/products', query: {'limit': 3000}),
-        api.get('/categories', query: {'flat': 1}).catchError((_) => []),
-        api.get('/customers', query: {'limit': 2000}).catchError((_) => []),
-        api.get('/wallets').catchError((_) => []),
-        api.get('/currencies').catchError((_) => []),
-      ]);
-      final prods = ApiClient.extractList(res[0]);
-      final cats = ApiClient.extractList(res[1]);
-      final custs = ApiClient.extractList(res[2]);
-      final walls = ApiClient.extractList(res[3]);
-      final currs = ApiClient.extractList(res[4]);
-
-      int? baseCur;
-      for (final c in currs) {
-        if (Fmt.toInt(c['is_base']) == 1 || Fmt.toDouble(c['rate_to_base']) == 1.0) {
-          baseCur = Fmt.toInt(c['id']);
-          break;
-        }
-      }
-      baseCur ??= currs.isNotEmpty ? Fmt.toInt(currs.first['id']) : null;
-
-      if (!mounted) return;
+    if (mounted) {
       setState(() {
-        _products = prods;
-        _categories = cats;
-        _customers = custs;
-        _wallets = walls;
-        _currencies = currs;
-        _baseCurrencyId = baseCur;
-        _selectedCurrencyId ??= baseCur;
-        if (_selectedWalletId == null && walls.isNotEmpty) {
-          _selectedWalletId = Fmt.toInt(walls.first['id']);
-        }
-        _loadingCatalog = false;
+        if (_products.isEmpty) _loadingCatalog = true;
+        _syncingProducts = true;
       });
-      _loadRecentSales();
+    }
+
+    // Load metadata (categories, customers, wallets, currencies) in parallel without blocking products
+    Future<void> loadMeta() async {
+      try {
+        final res = await Future.wait([
+          api.get('/categories', query: {'flat': 1}).catchError((_) => []),
+          api.get('/customers', query: {'limit': 1500}).catchError((_) => []),
+          api.get('/wallets').catchError((_) => []),
+          api.get('/currencies').catchError((_) => []),
+        ]);
+        final cats = ApiClient.extractList(res[0]);
+        final custs = ApiClient.extractList(res[1]);
+        final walls = ApiClient.extractList(res[2]);
+        final currs = ApiClient.extractList(res[3]);
+
+        int? baseCur;
+        for (final c in currs) {
+          if (Fmt.toInt(c['is_base']) == 1 || Fmt.toDouble(c['rate_to_base']) == 1.0) {
+            baseCur = Fmt.toInt(c['id']);
+            break;
+          }
+        }
+        baseCur ??= currs.isNotEmpty ? Fmt.toInt(currs.first['id']) : null;
+
+        if (!mounted) return;
+        setState(() {
+          if (cats.isNotEmpty) _categories = cats;
+          if (custs.isNotEmpty) _customers = custs;
+          if (walls.isNotEmpty) _wallets = walls;
+          if (currs.isNotEmpty) _currencies = currs;
+          _baseCurrencyId = baseCur ?? _baseCurrencyId;
+          _selectedCurrencyId ??= _baseCurrencyId;
+          if (_selectedWalletId == null && _wallets.isNotEmpty) {
+            _selectedWalletId = Fmt.toInt(_wallets.first['id']);
+          }
+        });
+      } catch (_) {}
+    }
+
+    loadMeta();
+    _loadRecentSales();
+
+    try {
+      await api.fetchProductsProgressive(
+        onUpdate: (items, isDone, fromCache) {
+          if (!mounted) return;
+          setState(() {
+            _products = items;
+            if (items.isNotEmpty || isDone) _loadingCatalog = false;
+            _syncingProducts = !isDone;
+          });
+        },
+      );
     } catch (e) {
       if (!mounted) return;
-      setState(() => _loadingCatalog = false);
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('فشل تحميل الأصناف: $e')));
+      setState(() {
+        _loadingCatalog = false;
+        _syncingProducts = false;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('تعذر تحميل الأصناف: $e'),
+          action: SnackBarAction(label: 'إعادة المحاولة', onPressed: _loadInitialData),
+        ),
+      );
     }
   }
 
@@ -489,7 +518,7 @@ class _SaleScreenState extends State<SaleScreen> with SingleTickerProviderStateM
       final res = await ApiClient.instance.post('/sales', payload);
       final invNo = (res is Map ? (res['invoice_number'] ?? res['sale_id'] ?? res['id'] ?? '') : '').toString();
       if (!mounted) return;
-      final savedItems = _cart.map((e) => {'name': e.name, 'quantity': e.quantity, 'unit_price': e.unitPrice, 'discount': e.discount}).toList();
+      final savedItems = _cart.map((e) => {'name': e.name, 'variant_name': e.variantName ?? '', 'quantity': e.quantity, 'unit_price': e.unitPrice, 'discount': e.discount}).toList();
       final savedSub = _subTotal;
       final savedDisc = _invoiceDiscount;
       final savedGrand = _grandTotal;
@@ -1326,21 +1355,64 @@ class _SaleScreenState extends State<SaleScreen> with SingleTickerProviderStateM
                           icon: const Icon(Icons.picture_as_pdf_outlined, color: AppTheme.primary, size: 20),
                           onPressed: () async {
                             try {
-                              final detail = await ApiClient.instance.get('/sales/$id', query: {'no_filter': 1});
-                              final items = ApiClient.extractList(detail, ['items', 'sale_items', 'data']);
+                              final invKey = (s['invoice_number'] ?? id).toString();
+                              final detail = await ApiClient.instance.get('/sales/$invKey', query: {'no_filter': 1});
+                              final full = (detail is Map && detail['sale'] is Map)
+                                  ? Map<String, dynamic>.from(detail['sale'])
+                                  : (detail is Map ? Map<String, dynamic>.from(detail) : s);
+                              final items = ApiClient.extractList(full['items'] ?? detail, ['items', 'sale_items', 'data']);
+                              final totalAmt = Fmt.toDouble(full['total_amount'] ?? s['total_amount'] ?? s['net_total']);
+                              final discAmt = Fmt.toDouble(full['discount'] ?? s['discount']);
+                              final paidAmt = Fmt.toDouble(full['paid_amount'] ?? s['paid_amount']);
                               final bytes = await PdfInvoiceService.buildInvoicePdf(
                                 title: 'فاتورة مبيعات',
-                                invoiceNumber: (s['invoice_number'] ?? id).toString(),
-                                dateStr: Fmt.dateShort(s['created_at']),
-                                customerName: (s['customer_name'] ?? 'عميل نقدي').toString(),
-                                paymentMethod: (s['payment_method'] ?? '').toString(),
+                                invoiceNumber: (full['invoice_number'] ?? s['invoice_number'] ?? id).toString(),
+                                dateStr: Fmt.dateShort(full['created_at'] ?? s['created_at']),
+                                customerName: (full['customer_name'] ?? s['customer_name'] ?? 'عميل نقدي').toString(),
+                                customerPhone: (full['customer_phone'] ?? s['customer_phone'] ?? '').toString(),
+                                paymentMethod: (full['payment_method'] ?? s['payment_method'] ?? '').toString(),
                                 items: items,
-                                subTotal: Fmt.toDouble(s['total_amount'] ?? s['net_total']),
-                                discount: Fmt.toDouble(s['discount']),
-                                grandTotal: Fmt.toDouble(s['total_amount'] ?? s['net_total']),
-                                notes: (s['note'] ?? '').toString(),
+                                subTotal: totalAmt + discAmt,
+                                discount: discAmt,
+                                grandTotal: totalAmt,
+                                paidAmount: paidAmt,
+                                notes: (full['note'] ?? full['notes'] ?? s['note'] ?? '').toString(),
                               );
-                              await PdfInvoiceService.printPdf(bytes, 'invoice_${s['invoice_number'] ?? id}');
+                              if (!mounted) return;
+                              await showModalBottomSheet(
+                                context: context,
+                                shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(18))),
+                                builder: (bCtx) => SafeArea(
+                                  child: Padding(
+                                    padding: const EdgeInsets.all(16),
+                                    child: Row(
+                                      children: [
+                                        Expanded(
+                                          child: ElevatedButton.icon(
+                                            icon: const Icon(Icons.print),
+                                            label: const Text('طباعة الفاتورة'),
+                                            onPressed: () async {
+                                              Navigator.pop(bCtx);
+                                              await PdfInvoiceService.printPdf(bytes, 'invoice_$invKey');
+                                            },
+                                          ),
+                                        ),
+                                        const SizedBox(width: 10),
+                                        Expanded(
+                                          child: OutlinedButton.icon(
+                                            icon: const Icon(Icons.share),
+                                            label: const Text('مشاركة PDF'),
+                                            onPressed: () async {
+                                              Navigator.pop(bCtx);
+                                              await PdfInvoiceService.sharePdf(bytes, 'invoice_$invKey.pdf');
+                                            },
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              );
                             } catch (e) {
                               if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$e')));
                             }

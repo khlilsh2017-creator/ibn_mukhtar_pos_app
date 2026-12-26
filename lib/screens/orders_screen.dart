@@ -6,6 +6,7 @@ import '../core/formatters.dart';
 import '../core/pdf_invoice_service.dart';
 import '../widgets/notifications_sheet.dart';
 import 'add_order_screen.dart';
+import 'drivers_screen.dart';
 
 class OrdersScreen extends StatefulWidget {
   const OrdersScreen({super.key});
@@ -117,8 +118,30 @@ class _OrdersScreenState extends State<OrdersScreen> {
     final id = Fmt.toInt(order['id']);
     final status = (order['status'] ?? '').toString().trim();
     int? selectedDriver = order['assigned_driver_id'] != null ? Fmt.toInt(order['assigned_driver_id']) : null;
+    Map<String, dynamic> fullOrder = Map<String, dynamic>.from(order);
     List<Map<String, dynamic>> orderItems = [];
-    bool loadingDetail = true;
+    List<Map<String, dynamic>> statusLog = [];
+    bool detailFetched = false;
+    bool fetchingStarted = false;
+
+    Future<void> ensureOrderDetails(StateSetter? setSheetState, BuildContext? ctx) async {
+      if (detailFetched) return;
+      try {
+        final res = await ApiClient.instance.get('/online-orders/$id', query: {'no_filter': 1});
+        final ordMap = (res is Map && res['order'] is Map)
+            ? Map<String, dynamic>.from(res['order'])
+            : (res is Map ? Map<String, dynamic>.from(res) : fullOrder);
+        final list = ApiClient.extractList(ordMap['items'] ?? res, ['items', 'order_items', 'data']);
+        final logs = ApiClient.extractList(ordMap['status_log'] ?? res, ['status_log']);
+        fullOrder = {...fullOrder, ...ordMap};
+        orderItems = list;
+        statusLog = logs;
+        detailFetched = true;
+        if (setSheetState != null && ctx != null && ctx.mounted) {
+          setSheetState(() {});
+        }
+      } catch (_) {}
+    }
 
     showModalBottomSheet(
       context: context,
@@ -126,12 +149,9 @@ class _OrdersScreenState extends State<OrdersScreen> {
       shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(22))),
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setSheetState) {
-          if (loadingDetail) {
-            loadingDetail = false;
-            ApiClient.instance.get('/online-orders/$id', query: {'no_filter': 1}).then((res) {
-              final list = ApiClient.extractList(res, ['items', 'order_items', 'data']);
-              if (ctx.mounted) setSheetState(() => orderItems = list);
-            }).catchError((_) {});
+          if (!fetchingStarted) {
+            fetchingStarted = true;
+            ensureOrderDetails(setSheetState, ctx);
           }
 
           final isOperational = ['جديد', 'مُسند لمندوب', 'قيد التوصيل'].contains(status);
@@ -228,21 +248,25 @@ class _OrdersScreenState extends State<OrdersScreen> {
                           icon: const Icon(Icons.print, size: 18),
                           label: const Text('طباعة الفاتورة'),
                           onPressed: () async {
+                            await ensureOrderDetails(setSheetState, ctx);
                             final bytes = await PdfInvoiceService.buildInvoicePdf(
                               title: 'فاتورة طلب إنترنت',
                               invoiceNumber: '#$id',
-                              dateStr: Fmt.dateShort(order['created_at']),
-                              customerName: (order['customer_name'] ?? '').toString(),
+                              dateStr: Fmt.dateShort(fullOrder['created_at']),
+                              customerName: (fullOrder['customer_name'] ?? '').toString(),
                               customerPhone: phone,
-                              customerAddress: '${order['governorate'] ?? ''} - ${order['customer_address'] ?? ''}',
-                              paymentMethod: (order['payment_method'] ?? '').toString(),
+                              customerAddress: '${fullOrder['governorate'] ?? ''} - ${fullOrder['customer_address'] ?? ''}',
+                              paymentMethod: (fullOrder['payment_method'] ?? '').toString(),
+                              driverName: (fullOrder['driver_name'] ?? '').toString(),
+                              statusText: (fullOrder['status'] ?? status).toString(),
                               items: orderItems,
-                              subTotal: total,
-                              discount: Fmt.toDouble(order['discount']),
-                              deliveryFee: Fmt.toDouble(order['delivery_fee']),
-                              grandTotal: total,
-                              paidAmount: paid,
-                              notes: (order['notes'] ?? '').toString(),
+                              subTotal: Fmt.toDouble(fullOrder['subtotal'] ?? total),
+                              discount: Fmt.toDouble(fullOrder['discount']),
+                              deliveryFee: Fmt.toDouble(fullOrder['delivery_fee']),
+                              grandTotal: Fmt.toDouble(fullOrder['total_amount'] ?? total),
+                              paidAmount: Fmt.toDouble(fullOrder['paid_amount'] ?? fullOrder['prepaid_paid'] ?? paid),
+                              notes: (fullOrder['notes'] ?? '').toString(),
+                              statusLog: statusLog,
                             );
                             await PdfInvoiceService.printPdf(bytes, 'order_$id');
                           },
@@ -254,21 +278,25 @@ class _OrdersScreenState extends State<OrdersScreen> {
                           icon: const Icon(Icons.share, size: 18),
                           label: const Text('مشاركة PDF'),
                           onPressed: () async {
+                            await ensureOrderDetails(setSheetState, ctx);
                             final bytes = await PdfInvoiceService.buildInvoicePdf(
                               title: 'فاتورة طلب إنترنت',
                               invoiceNumber: '#$id',
-                              dateStr: Fmt.dateShort(order['created_at']),
-                              customerName: (order['customer_name'] ?? '').toString(),
+                              dateStr: Fmt.dateShort(fullOrder['created_at']),
+                              customerName: (fullOrder['customer_name'] ?? '').toString(),
                               customerPhone: phone,
-                              customerAddress: '${order['governorate'] ?? ''} - ${order['customer_address'] ?? ''}',
-                              paymentMethod: (order['payment_method'] ?? '').toString(),
+                              customerAddress: '${fullOrder['governorate'] ?? ''} - ${fullOrder['customer_address'] ?? ''}',
+                              paymentMethod: (fullOrder['payment_method'] ?? '').toString(),
+                              driverName: (fullOrder['driver_name'] ?? '').toString(),
+                              statusText: (fullOrder['status'] ?? status).toString(),
                               items: orderItems,
-                              subTotal: total,
-                              discount: Fmt.toDouble(order['discount']),
-                              deliveryFee: Fmt.toDouble(order['delivery_fee']),
-                              grandTotal: total,
-                              paidAmount: paid,
-                              notes: (order['notes'] ?? '').toString(),
+                              subTotal: Fmt.toDouble(fullOrder['subtotal'] ?? total),
+                              discount: Fmt.toDouble(fullOrder['discount']),
+                              deliveryFee: Fmt.toDouble(fullOrder['delivery_fee']),
+                              grandTotal: Fmt.toDouble(fullOrder['total_amount'] ?? total),
+                              paidAmount: Fmt.toDouble(fullOrder['paid_amount'] ?? fullOrder['prepaid_paid'] ?? paid),
+                              notes: (fullOrder['notes'] ?? '').toString(),
+                              statusLog: statusLog,
                             );
                             await PdfInvoiceService.sharePdf(bytes, 'order_$id.pdf');
                           },

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
@@ -26,6 +27,8 @@ class ApiClient {
   static const _keyUserJson = 'pos_user_json';
 
   final FlutterSecureStorage _secure = const FlutterSecureStorage();
+  final http.Client _http = http.Client();
+  final Map<String, dynamic> _memCache = {};
 
   static const String defaultTunnelUrl = 'https://cashier.ibnalmukhtar.com';
   static const String defaultLanUrl = 'http://192.168.1.102:3000';
@@ -100,14 +103,48 @@ class ApiClient {
   Future<void> logout() async {
     _token = null;
     _currentUser = null;
+    _memCache.clear();
     await _secure.delete(key: _keyToken);
     await _secure.delete(key: _keyUserJson);
+  }
+
+  // ---- Local + Memory Instant Cache ----
+  Future<void> saveCache(String key, dynamic data) async {
+    _memCache[key] = data;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString('cache_v1_$key', jsonEncode(data));
+    } catch (_) {}
+  }
+
+  Future<dynamic> loadCache(String key) async {
+    if (_memCache.containsKey(key)) return _memCache[key];
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString('cache_v1_$key');
+      if (raw != null && raw.isNotEmpty) {
+        final decoded = jsonDecode(raw);
+        _memCache[key] = decoded;
+        return decoded;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  List<Map<String, dynamic>>? getMemoryCacheList(String key) {
+    final val = _memCache[key];
+    if (val is List) {
+      return val.whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList();
+    }
+    return null;
   }
 
   Map<String, String> _headers({bool withAuth = true}) {
     final h = <String, String>{
       'Content-Type': 'application/json; charset=utf-8',
       'Accept': 'application/json',
+      'Accept-Encoding': 'gzip',
+      'Connection': 'keep-alive',
     };
     if (withAuth && _token != null && _token!.isNotEmpty) {
       h['Authorization'] = 'Bearer $_token';
@@ -135,9 +172,9 @@ class ApiClient {
     if (base.isEmpty) throw ApiException(0, 'الرابط فارغ');
     final sw = Stopwatch()..start();
     try {
-      final res = await http
+      final res = await _http
           .get(Uri.parse('$base/healthz'), headers: _headers(withAuth: false))
-          .timeout(const Duration(seconds: 12));
+          .timeout(const Duration(seconds: 15));
       sw.stop();
       final decoded = _tryDecode(res.body);
       if (res.statusCode >= 200 && res.statusCode < 300) {
@@ -163,25 +200,146 @@ class ApiClient {
     return user;
   }
 
-  Future<dynamic> get(String path, {Map<String, dynamic>? query, bool withAuth = true}) async {
+  Future<dynamic> get(
+    String path, {
+    Map<String, dynamic>? query,
+    bool withAuth = true,
+    Duration timeout = const Duration(seconds: 40),
+    int retries = 2,
+  }) async {
     final uri = _buildUri(path, query);
-    try {
-      final res = await http.get(uri, headers: _headers(withAuth: withAuth)).timeout(const Duration(seconds: 25));
-      return _handleResponse(res);
-    } on TimeoutException {
-      throw ApiException(408, 'انتهت مهلة الطلب، تحقق من الاتصال');
-    } catch (e) {
-      if (e is ApiException) rethrow;
-      throw ApiException(0, 'خطأ في الاتصال بالخادم: $e');
+    Object? lastErr;
+    for (int attempt = 0; attempt <= retries; attempt++) {
+      try {
+        final res = await _http.get(uri, headers: _headers(withAuth: withAuth)).timeout(timeout);
+        if ((res.statusCode == 502 || res.statusCode == 503 || res.statusCode == 504) && attempt < retries) {
+          await Future.delayed(Duration(milliseconds: 600 * (attempt + 1)));
+          continue;
+        }
+        return _handleResponse(res);
+      } on TimeoutException catch (e) {
+        lastErr = e;
+        if (attempt < retries) {
+          await Future.delayed(Duration(milliseconds: 600 * (attempt + 1)));
+          continue;
+        }
+        throw ApiException(408, 'انتهت مهلة الطلب، تحقق من سرعة الاتصال');
+      } on SocketException catch (e) {
+        lastErr = e;
+        if (attempt < retries) {
+          await Future.delayed(Duration(milliseconds: 700 * (attempt + 1)));
+          continue;
+        }
+        throw ApiException(0, 'تعذر الاتصال بالخادم، تحقق من الإنترنت أو قناة Cloudflare');
+      } on http.ClientException catch (e) {
+        lastErr = e;
+        if (attempt < retries) {
+          await Future.delayed(Duration(milliseconds: 700 * (attempt + 1)));
+          continue;
+        }
+        throw ApiException(0, 'انقطع الاتصال بالخادم أثناء التحميل، أعد المحاولة');
+      } catch (e) {
+        if (e is ApiException) rethrow;
+        lastErr = e;
+        if (attempt < retries) {
+          await Future.delayed(Duration(milliseconds: 600 * (attempt + 1)));
+          continue;
+        }
+        throw ApiException(0, 'خطأ في الاتصال بالخادم: $lastErr');
+      }
     }
+    throw ApiException(0, 'تعذر الاتصال بالخادم');
+  }
+
+  /// Progressive smooth product loading:
+  /// - Immediately returns cached products (if any) so UI opens with zero delay.
+  /// - Fetches page 1 (250 items) fast, then loads remaining pages (300/page) silently in background.
+  Future<List<Map<String, dynamic>>> fetchProductsProgressive({
+    required void Function(List<Map<String, dynamic>> items, bool isDone, bool fromCache) onUpdate,
+  }) async {
+    const cacheKey = 'products_catalog';
+    final cachedRaw = await loadCache(cacheKey);
+    final cachedList = extractList(cachedRaw);
+    if (cachedList.isNotEmpty) {
+      onUpdate(cachedList, false, true);
+    }
+
+    final Map<int, Map<String, dynamic>> byId = {};
+    final List<Map<String, dynamic>> merged = [];
+
+    void addChunk(List<Map<String, dynamic>> chunk) {
+      for (final p in chunk) {
+        final id = int.tryParse((p['id'] ?? '').toString()) ?? 0;
+        if (id > 0) {
+          if (!byId.containsKey(id)) {
+            byId[id] = p;
+            merged.add(p);
+          } else {
+            byId[id] = p;
+          }
+        } else {
+          merged.add(p);
+        }
+      }
+    }
+
+    try {
+      const firstLimit = 250;
+      const nextLimit = 300;
+      final firstRes = await get('/products', query: {'page': 1, 'limit': firstLimit}, retries: 2);
+      final firstList = extractList(firstRes);
+      addChunk(firstList);
+
+      if (firstList.length < firstLimit) {
+        onUpdate(List<Map<String, dynamic>>.from(merged), true, false);
+        unawaited(saveCache(cacheKey, merged));
+        return merged;
+      }
+
+      onUpdate(List<Map<String, dynamic>>.from(merged), false, false);
+
+      for (int page = 2; page <= 15; page++) {
+        try {
+          final res = await get('/products', query: {'page': page, 'limit': nextLimit}, retries: 1);
+          final chunk = extractList(res);
+          if (chunk.isEmpty) break;
+          addChunk(chunk);
+          final done = chunk.length < nextLimit;
+          onUpdate(List<Map<String, dynamic>>.from(merged), done, false);
+          if (done) break;
+        } catch (_) {
+          // Keep whatever pages succeeded so far without breaking the catalog
+          break;
+        }
+      }
+
+      onUpdate(List<Map<String, dynamic>>.from(merged), true, false);
+      if (merged.isNotEmpty) {
+        unawaited(saveCache(cacheKey, merged));
+      }
+      return merged;
+    } catch (e) {
+      if (cachedList.isNotEmpty) {
+        onUpdate(cachedList, true, true);
+        return cachedList;
+      }
+      rethrow;
+    }
+  }
+
+  Future<List<Map<String, dynamic>>> searchProductsRemote(String query) async {
+    final q = query.trim();
+    if (q.isEmpty) return [];
+    final res = await get('/products', query: {'search': q, 'limit': 60}, retries: 1);
+    return extractList(res);
   }
 
   Future<dynamic> post(String path, Map<String, dynamic> body, {bool withAuth = true}) async {
     final uri = _buildUri(path);
     try {
-      final res = await http
+      final res = await _http
           .post(uri, headers: _headers(withAuth: withAuth), body: jsonEncode(body))
-          .timeout(const Duration(seconds: 30));
+          .timeout(const Duration(seconds: 35));
       return _handleResponse(res);
     } on TimeoutException {
       throw ApiException(408, 'انتهت مهلة الإرسال، تحقق قبل إعادة المحاولة');
@@ -194,9 +352,9 @@ class ApiClient {
   Future<dynamic> put(String path, Map<String, dynamic> body) async {
     final uri = _buildUri(path);
     try {
-      final res = await http
+      final res = await _http
           .put(uri, headers: _headers(), body: jsonEncode(body))
-          .timeout(const Duration(seconds: 30));
+          .timeout(const Duration(seconds: 35));
       return _handleResponse(res);
     } on TimeoutException {
       throw ApiException(408, 'انتهت مهلة التحديث');
@@ -251,6 +409,7 @@ class ApiClient {
         'sales',
         'transactions',
         'suggestions',
+        'suppliers',
       ]]) {
     if (data is List) {
       return data.whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList();

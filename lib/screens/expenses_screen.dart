@@ -14,6 +14,7 @@ class ExpensesScreen extends StatefulWidget {
 class _ExpensesScreenState extends State<ExpensesScreen> {
   final _searchCtrl = TextEditingController();
   bool _loading = true;
+  bool _syncing = false;
   String _statusFilter = 'active';
   String _typeFilter = ''; // '' | operating | ga
   String _datePreset = 'month'; // today | week | month | all
@@ -21,7 +22,7 @@ class _ExpensesScreenState extends State<ExpensesScreen> {
   List<Map<String, dynamic>> _expenses = [];
   List<Map<String, dynamic>> _wallets = [];
   List<Map<String, dynamic>> _currencies = [];
-  List<String> _suggestions = [];
+  List<Map<String, dynamic>> _suggestions = [];
 
   @override
   void initState() {
@@ -43,8 +44,30 @@ class _ExpensesScreenState extends State<ExpensesScreen> {
   }
 
   Future<void> _loadData() async {
-    setState(() => _loading = true);
     final api = ApiClient.instance;
+    if (_expenses.isEmpty) {
+      final cachedExp = await api.loadCache('expenses_list');
+      final cachedSugg = await api.loadCache('expenses_suggestions');
+      final cachedWalls = await api.loadCache('wallets_list');
+      final cachedCurrs = await api.loadCache('currencies_list');
+      final expList = ApiClient.extractList(cachedExp);
+      if (expList.isNotEmpty && mounted) {
+        setState(() {
+          _expenses = expList;
+          _suggestions = ApiClient.extractList(cachedSugg);
+          if (_wallets.isEmpty) _wallets = ApiClient.extractList(cachedWalls);
+          if (_currencies.isEmpty) _currencies = ApiClient.extractList(cachedCurrs);
+          _loading = false;
+          _syncing = true;
+        });
+      }
+    }
+    if (mounted) {
+      setState(() {
+        if (_expenses.isEmpty) _loading = true;
+        _syncing = true;
+      });
+    }
     try {
       final res = await Future.wait([
         api.get('/expenses', query: {
@@ -52,60 +75,129 @@ class _ExpensesScreenState extends State<ExpensesScreen> {
           if (_typeFilter.isNotEmpty) 'expense_type': _typeFilter,
           if (_searchCtrl.text.trim().isNotEmpty) 'search': _searchCtrl.text.trim(),
           ..._dateQuery(),
-          'limit': 150,
+          'limit': 250,
         }),
         if (_wallets.isEmpty) api.get('/wallets').catchError((_) => []) else Future.value(_wallets),
         if (_currencies.isEmpty) api.get('/currencies').catchError((_) => []) else Future.value(_currencies),
-        if (_suggestions.isEmpty) api.get('/expenses/suggestions').catchError((_) => []) else Future.value(_suggestions),
+        api.get('/expenses/suggestions').catchError((_) => []),
       ]);
 
-      List<String> suggs = _suggestions;
-      if (_suggestions.isEmpty) {
-        final rawSugg = res[3];
-        if (rawSugg is List) {
-          suggs = rawSugg.map((e) => (e is Map ? (e['name'] ?? '') : e).toString()).where((s) => s.isNotEmpty).take(12).toList();
-        } else if (rawSugg is Map && rawSugg['suggestions'] is List) {
-          suggs = (rawSugg['suggestions'] as List)
-              .map((e) => (e is Map ? (e['name'] ?? '') : e).toString())
-              .where((s) => s.isNotEmpty)
-              .take(12)
-              .toList();
-        }
+      final expList = ApiClient.extractList(res[0]);
+      final suggList = ApiClient.extractList(res[3]);
+      final walls = _wallets.isEmpty ? ApiClient.extractList(res[1]) : _wallets;
+      final currs = _currencies.isEmpty ? ApiClient.extractList(res[2]) : _currencies;
+
+      if (_searchCtrl.text.trim().isEmpty && _statusFilter == 'active' && _typeFilter.isEmpty) {
+        api.saveCache('expenses_list', expList);
       }
+      if (suggList.isNotEmpty) api.saveCache('expenses_suggestions', suggList);
+      if (walls.isNotEmpty) api.saveCache('wallets_list', walls);
+      if (currs.isNotEmpty) api.saveCache('currencies_list', currs);
 
       if (!mounted) return;
       setState(() {
-        _expenses = ApiClient.extractList(res[0]);
-        if (_wallets.isEmpty) _wallets = ApiClient.extractList(res[1]);
-        if (_currencies.isEmpty) _currencies = ApiClient.extractList(res[2]);
-        _suggestions = suggs;
+        _expenses = expList;
+        _wallets = walls;
+        _currencies = currs;
+        if (suggList.isNotEmpty) _suggestions = suggList;
         _loading = false;
+        _syncing = false;
       });
     } catch (e) {
       if (!mounted) return;
-      setState(() => _loading = false);
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('فشل تحميل المصروفات: $e')));
+      setState(() {
+        _loading = false;
+        _syncing = false;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('فشل تحديث المصروفات: $e')));
     }
   }
 
-  void _openAddExpenseSheet() {
-    final nameCtrl = TextEditingController();
-    final amountCtrl = TextEditingController();
-    final cashCtrl = TextEditingController();
-    final walletCtrl = TextEditingController();
-    final noteCtrl = TextEditingController();
-    String paymentMethod = 'cash';
-    String expenseType = 'operating';
-    int? walletId = _wallets.isNotEmpty ? Fmt.toInt(_wallets.first['id']) : null;
-    int? currencyId;
-    for (final c in _currencies) {
-      if (Fmt.toInt(c['is_base']) == 1 || Fmt.toDouble(c['rate_to_base']) == 1.0) {
-        currencyId = Fmt.toInt(c['id']);
-        break;
-      }
+  String _paymentLabel(String method, [String? walletName]) {
+    if (method == 'wallet') {
+      return (walletName != null && walletName.isNotEmpty) ? 'محفظة ($walletName)' : 'محفظة';
     }
-    currencyId ??= _currencies.isNotEmpty ? Fmt.toInt(_currencies.first['id']) : null;
+    if (method == 'mixed') {
+      return (walletName != null && walletName.isNotEmpty) ? 'مختلط (نقد + $walletName)' : 'مختلط';
+    }
+    return 'نقداً (الصندوق)';
+  }
+
+  List<Map<String, dynamic>> get _filteredExpenses {
+    final q = _searchCtrl.text.trim().toLowerCase();
+    if (q.isEmpty) return _expenses;
+    return _expenses.where((e) {
+      final name = (e['name'] ?? '').toString().toLowerCase();
+      final note = (e['note'] ?? e['notes'] ?? '').toString().toLowerCase();
+      final wallet = (e['wallet_name'] ?? '').toString().toLowerCase();
+      final pm = (e['payment_method'] ?? '').toString().toLowerCase();
+      return name.contains(q) || note.contains(q) || wallet.contains(q) || pm.contains(q);
+    }).toList();
+  }
+
+  void _openAddExpenseSheet({Map<String, dynamic>? existing}) {
+    final isEdit = existing != null;
+    final editId = isEdit ? Fmt.toInt(existing['id']) : 0;
+    final nameCtrl = TextEditingController(text: isEdit ? (existing['name'] ?? '').toString() : '');
+    final amountCtrl = TextEditingController(text: isEdit ? Fmt.toDouble(existing['amount']).toString() : '');
+    final cashCtrl = TextEditingController(text: isEdit && Fmt.toDouble(existing['cash_amount']) > 0 ? Fmt.toDouble(existing['cash_amount']).toString() : '');
+    final walletCtrl = TextEditingController(text: isEdit && Fmt.toDouble(existing['wallet_amount']) > 0 ? Fmt.toDouble(existing['wallet_amount']).toString() : '');
+    final noteCtrl = TextEditingController(text: isEdit ? (existing['note'] ?? existing['notes'] ?? '').toString() : '');
+    String paymentMethod = isEdit ? (existing['payment_method'] ?? 'cash').toString() : 'cash';
+    if (!['cash', 'wallet', 'mixed'].contains(paymentMethod)) paymentMethod = 'cash';
+    String expenseType = isEdit ? (existing['expense_type'] ?? 'operating').toString() : 'operating';
+    if (!['operating', 'ga'].contains(expenseType)) expenseType = 'operating';
+    String? autoFilledHint;
+    int? walletId = (isEdit && existing['wallet_id'] != null && _wallets.any((w) => Fmt.toInt(w['id']) == Fmt.toInt(existing['wallet_id'])))
+        ? Fmt.toInt(existing['wallet_id'])
+        : (_wallets.isNotEmpty ? Fmt.toInt(_wallets.first['id']) : null);
+    int? currencyId;
+    if (isEdit && existing['currency_id'] != null && _currencies.any((c) => Fmt.toInt(c['id']) == Fmt.toInt(existing['currency_id']))) {
+      currencyId = Fmt.toInt(existing['currency_id']);
+    } else {
+      for (final c in _currencies) {
+        if (Fmt.toInt(c['is_base']) == 1 || Fmt.toDouble(c['rate_to_base']) == 1.0) {
+          currencyId = Fmt.toInt(c['id']);
+          break;
+        }
+      }
+      currencyId ??= _currencies.isNotEmpty ? Fmt.toInt(_currencies.first['id']) : null;
+    }
     bool saving = false;
+
+    void applySuggestion(Map<String, dynamic> s, StateSetter setSheetState, {bool setText = true}) {
+      final sName = (s['name'] ?? '').toString().trim();
+      final lastPm = (s['last_payment_method'] ?? s['payment_method'] ?? '').toString().trim();
+      final lastWId = Fmt.toInt(s['last_wallet_id'] ?? s['wallet_id']);
+      final lastWName = (s['last_wallet_name'] ?? s['wallet_name'] ?? '').toString().trim();
+      final lastCurrId = Fmt.toInt(s['last_currency_id'] ?? s['currency_id']);
+      final lastType = (s['last_expense_type'] ?? s['expense_type'] ?? '').toString().trim();
+
+      setSheetState(() {
+        if (setText && sName.isNotEmpty) {
+          nameCtrl.text = sName;
+          nameCtrl.selection = TextSelection.collapsed(offset: nameCtrl.text.length);
+        }
+        if (lastPm == 'cash' || lastPm == 'wallet' || lastPm == 'mixed') {
+          paymentMethod = lastPm;
+        }
+        if (lastWId > 0 && _wallets.any((w) => Fmt.toInt(w['id']) == lastWId)) {
+          walletId = lastWId;
+        }
+        if (lastCurrId > 0 && _currencies.any((c) => Fmt.toInt(c['id']) == lastCurrId)) {
+          currencyId = lastCurrId;
+        }
+        if (lastType == 'operating' || lastType == 'ga') {
+          expenseType = lastType;
+        }
+        String resolvedWName = lastWName;
+        if (resolvedWName.isEmpty && walletId != null) {
+          final wMatch = _wallets.where((w) => Fmt.toInt(w['id']) == walletId);
+          if (wMatch.isNotEmpty) resolvedWName = (wMatch.first['name'] ?? '').toString();
+        }
+        autoFilledHint = 'تم ضبط آخر طريقة دفع تلقائياً: ${_paymentLabel(paymentMethod, resolvedWName)}';
+      });
+    }
 
     showModalBottomSheet(
       context: context,
@@ -113,6 +205,14 @@ class _ExpensesScreenState extends State<ExpensesScreen> {
       shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(22))),
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setSheetState) {
+          final q = nameCtrl.text.trim().toLowerCase();
+          final matchingSuggs = q.isEmpty
+              ? _suggestions.take(15).toList()
+              : _suggestions
+                  .where((s) => (s['name'] ?? '').toString().toLowerCase().contains(q))
+                  .take(15)
+                  .toList();
+
           return Padding(
             padding: EdgeInsets.fromLTRB(16, 16, 16, MediaQuery.of(ctx).viewInsets.bottom + 16),
             child: SingleChildScrollView(
@@ -120,27 +220,103 @@ class _ExpensesScreenState extends State<ExpensesScreen> {
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  const Text('تسجيل مصروف جديد', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w900)),
-                  if (_suggestions.isNotEmpty) ...[
-                    const SizedBox(height: 10),
-                    SizedBox(
-                      height: 36,
-                      child: ListView(
-                        scrollDirection: Axis.horizontal,
-                        children: _suggestions
-                            .map((s) => Padding(
-                                  padding: const EdgeInsets.only(left: 6),
-                                  child: ActionChip(
-                                    label: Text(s, style: const TextStyle(fontSize: 12)),
-                                    onPressed: () => setSheetState(() => nameCtrl.text = s),
-                                  ),
-                                ))
-                            .toList(),
+                  Text(isEdit ? 'تعديل المصروف #$editId' : 'تسجيل مصروف جديد', style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w900)),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: nameCtrl,
+                    decoration: InputDecoration(
+                      labelText: 'ابحث أو اكتب اسم المصروف *',
+                      prefixIcon: const Icon(Icons.search),
+                      suffixIcon: nameCtrl.text.isNotEmpty
+                          ? IconButton(
+                              icon: const Icon(Icons.clear, size: 18),
+                              onPressed: () => setSheetState(() {
+                                nameCtrl.clear();
+                                autoFilledHint = null;
+                              }),
+                            )
+                          : null,
+                    ),
+                    onChanged: (val) {
+                      final trimmed = val.trim().toLowerCase();
+                      Map<String, dynamic>? exact;
+                      if (trimmed.isNotEmpty) {
+                        for (final s in _suggestions) {
+                          if ((s['name'] ?? '').toString().trim().toLowerCase() == trimmed) {
+                            exact = s;
+                            break;
+                          }
+                        }
+                        if (exact == null) {
+                          for (final e in _expenses) {
+                            if ((e['name'] ?? '').toString().trim().toLowerCase() == trimmed) {
+                              exact = e;
+                              break;
+                            }
+                          }
+                        }
+                      }
+                      if (exact != null) {
+                        applySuggestion(exact, setSheetState, setText: false);
+                      } else {
+                        setSheetState(() {
+                          autoFilledHint = null;
+                        });
+                      }
+                    },
+                  ),
+                  if (autoFilledHint != null) ...[
+                    const SizedBox(height: 6),
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                      decoration: BoxDecoration(
+                        color: AppTheme.success.withOpacity(0.10),
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: AppTheme.success.withOpacity(0.35)),
+                      ),
+                      child: Row(
+                        children: [
+                          const Icon(Icons.auto_fix_high, size: 16, color: AppTheme.success),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Text(
+                              autoFilledHint!,
+                              style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: AppTheme.success),
+                            ),
+                          ),
+                        ],
                       ),
                     ),
                   ],
-                  const SizedBox(height: 10),
-                  TextField(controller: nameCtrl, decoration: const InputDecoration(labelText: 'بيان / اسم المصروف *')),
+                  if (matchingSuggs.isNotEmpty) ...[
+                    const SizedBox(height: 8),
+                    SizedBox(
+                      height: 38,
+                      child: ListView.separated(
+                        scrollDirection: Axis.horizontal,
+                        itemCount: matchingSuggs.length,
+                        separatorBuilder: (_, __) => const SizedBox(width: 6),
+                        itemBuilder: (_, i) {
+                          final s = matchingSuggs[i];
+                          final sName = (s['name'] ?? '').toString();
+                          final lastPm = (s['last_payment_method'] ?? 'cash').toString();
+                          final lastW = (s['last_wallet_name'] ?? '').toString();
+                          final pmShort = lastPm == 'wallet'
+                              ? (lastW.isNotEmpty ? lastW : 'محفظة')
+                              : (lastPm == 'mixed' ? 'مختلط' : 'نقد');
+                          return ActionChip(
+                            avatar: Icon(
+                              lastPm == 'wallet' ? Icons.account_balance_wallet_outlined : Icons.payments_outlined,
+                              size: 14,
+                              color: AppTheme.primary,
+                            ),
+                            label: Text('$sName • $pmShort', style: const TextStyle(fontSize: 11.5)),
+                            onPressed: () => applySuggestion(s, setSheetState),
+                          );
+                        },
+                      ),
+                    ),
+                  ],
                   const SizedBox(height: 10),
                   Row(
                     children: [
@@ -201,57 +377,79 @@ class _ExpensesScreenState extends State<ExpensesScreen> {
                     Row(
                       children: [
                         Expanded(
-                          child: TextField(controller: cashCtrl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'الجزء النقدي')),
+                          child: TextField(
+                            controller: cashCtrl,
+                            keyboardType: TextInputType.number,
+                            decoration: const InputDecoration(labelText: 'الجزء النقدي'),
+                          ),
                         ),
                         const SizedBox(width: 10),
                         Expanded(
-                          child: TextField(controller: walletCtrl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'جزء المحفظة')),
+                          child: TextField(
+                            controller: walletCtrl,
+                            keyboardType: TextInputType.number,
+                            decoration: const InputDecoration(labelText: 'جزء المحفظة'),
+                          ),
                         ),
                       ],
                     ),
                   ],
                   const SizedBox(height: 10),
-                  TextField(controller: noteCtrl, decoration: const InputDecoration(labelText: 'ملاحظة (اختياري)')),
+                  TextField(controller: noteCtrl, maxLines: 2, decoration: const InputDecoration(labelText: 'ملاحظات (اختياري)')),
                   const SizedBox(height: 16),
                   SizedBox(
                     width: double.infinity,
                     child: ElevatedButton.icon(
+                      style: ElevatedButton.styleFrom(backgroundColor: AppTheme.danger),
                       onPressed: saving
                           ? null
                           : () async {
-                              final amt = Fmt.toDouble(amountCtrl.text);
-                              if (nameCtrl.text.trim().isEmpty || amt <= 0) {
-                                ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('أدخل اسم المصروف ومبلغاً صحيحاً')));
+                              final name = nameCtrl.text.trim();
+                              final amount = Fmt.toDouble(amountCtrl.text);
+                              if (name.isEmpty || amount <= 0) {
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  const SnackBar(content: Text('يرجى إدخال اسم المصروف ومبلغ صحيح')),
+                                );
                                 return;
                               }
                               setSheetState(() => saving = true);
                               try {
-                                await ApiClient.instance.post('/expenses', {
-                                  'name': nameCtrl.text.trim(),
-                                  'amount': amt,
-                                  'currency_id': currencyId,
+                                final body = <String, dynamic>{
+                                  'name': name,
+                                  'amount': amount,
                                   'payment_method': paymentMethod,
-                                  'wallet_id': paymentMethod == 'cash' ? null : walletId,
-                                  if (paymentMethod == 'mixed') 'cash_amount': Fmt.toDouble(cashCtrl.text),
-                                  if (paymentMethod == 'mixed') 'wallet_amount': Fmt.toDouble(walletCtrl.text),
-                                  if (paymentMethod == 'mixed') 'cash_currency_id': currencyId,
-                                  if (paymentMethod == 'mixed') 'wallet_currency_id': currencyId,
                                   'expense_type': expenseType,
+                                  if (currencyId != null) 'currency_id': currencyId,
+                                  if (paymentMethod == 'wallet' || paymentMethod == 'mixed') 'wallet_id': walletId,
+                                  if (paymentMethod == 'mixed') ...{
+                                    'cash_amount': Fmt.toDouble(cashCtrl.text),
+                                    'wallet_amount': Fmt.toDouble(walletCtrl.text),
+                                  },
                                   'note': noteCtrl.text.trim(),
-                                });
-                                if (!mounted) return;
+                                };
+                                if (isEdit && editId > 0) {
+                                  await ApiClient.instance.put('/expenses/$editId', body);
+                                } else {
+                                  await ApiClient.instance.post('/expenses', body);
+                                }
+                                if (!ctx.mounted) return;
                                 Navigator.pop(ctx);
                                 ScaffoldMessenger.of(context).showSnackBar(
-                                  const SnackBar(content: Text('تم تسجيل المصروف بنجاح ✓'), backgroundColor: AppTheme.success),
+                                  SnackBar(
+                                    content: Text(isEdit ? 'تم تعديل المصروف بنجاح' : 'تم تسجيل المصروف بنجاح'),
+                                    backgroundColor: AppTheme.success,
+                                  ),
                                 );
                                 _loadData();
                               } catch (e) {
                                 setSheetState(() => saving = false);
-                                ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$e'), backgroundColor: AppTheme.danger));
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  SnackBar(content: Text('فشل الحفظ: $e'), backgroundColor: AppTheme.danger),
+                                );
                               }
                             },
-                      icon: const Icon(Icons.save),
-                      label: Text(saving ? 'جاري الحفظ...' : 'حفظ المصروف'),
+                      icon: const Icon(Icons.save_outlined),
+                      label: Text(saving ? 'جاري الحفظ...' : (isEdit ? 'حفظ التعديلات' : 'حفظ المصروف')),
                     ),
                   ),
                 ],
@@ -263,18 +461,29 @@ class _ExpensesScreenState extends State<ExpensesScreen> {
     );
   }
 
-  Future<void> _cancelExpense(int id) async {
+  Future<void> _cancelExpense(int id, String name) async {
     final reasonCtrl = TextEditingController();
     final ok = await showDialog<bool>(
       context: context,
-      builder: (_) => AlertDialog(
+      builder: (ctx) => AlertDialog(
         title: const Text('إلغاء المصروف'),
-        content: TextField(controller: reasonCtrl, decoration: const InputDecoration(labelText: 'سبب الإلغاء (اختياري)')),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('هل تريد إلغاء المصروف "$name" وإعادة مبلغه للصندوق/المحفظة؟'),
+            const SizedBox(height: 10),
+            TextField(
+              controller: reasonCtrl,
+              decoration: const InputDecoration(labelText: 'سبب الإلغاء (اختياري)'),
+            ),
+          ],
+        ),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('تراجع')),
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('تراجع')),
           ElevatedButton(
             style: ElevatedButton.styleFrom(backgroundColor: AppTheme.danger),
-            onPressed: () => Navigator.pop(context, true),
+            onPressed: () => Navigator.pop(ctx, true),
             child: const Text('تأكيد الإلغاء'),
           ),
         ],
@@ -282,21 +491,35 @@ class _ExpensesScreenState extends State<ExpensesScreen> {
     );
     if (ok != true) return;
     try {
-      await ApiClient.instance.post('/expenses/$id/cancel', {'reason': reasonCtrl.text.trim()});
+      final reason = reasonCtrl.text.trim().isNotEmpty ? reasonCtrl.text.trim() : 'إلغاء من التطبيق';
+      await ApiClient.instance.post('/expenses/$id/cancel', {'reason': reason});
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('تم إلغاء المصروف')));
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('تم إلغاء المصروف بنجاح'), backgroundColor: AppTheme.success),
+      );
       _loadData();
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$e'), backgroundColor: AppTheme.danger));
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('فشل الإلغاء: $e'), backgroundColor: AppTheme.danger));
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    final total = _expenses.fold<double>(0, (s, e) => s + Fmt.toDouble(e['amount']));
-    final opSum = _expenses.where((e) => (e['expense_type'] ?? 'operating') == 'operating').fold<double>(0, (s, e) => s + Fmt.toDouble(e['amount']));
-    final gaSum = _expenses.where((e) => e['expense_type'] == 'ga').fold<double>(0, (s, e) => s + Fmt.toDouble(e['amount']));
+    final list = _filteredExpenses;
+    double total = 0;
+    double opSum = 0;
+    double gaSum = 0;
+    for (final e in list) {
+      if ((e['status'] ?? 'active') == 'cancelled') continue;
+      final amt = Fmt.toDouble(e['amount_base'] ?? e['amount']);
+      total += amt;
+      if (e['expense_type'] == 'ga') {
+        gaSum += amt;
+      } else {
+        opSum += amt;
+      }
+    }
 
     return Scaffold(
       appBar: AppBar(
@@ -315,6 +538,7 @@ class _ExpensesScreenState extends State<ExpensesScreen> {
       ),
       body: Column(
         children: [
+          if (_syncing) const LinearProgressIndicator(minHeight: 2),
           Padding(
             padding: const EdgeInsets.fromLTRB(12, 10, 12, 4),
             child: Row(
@@ -331,11 +555,26 @@ class _ExpensesScreenState extends State<ExpensesScreen> {
             padding: const EdgeInsets.fromLTRB(12, 6, 12, 4),
             child: TextField(
               controller: _searchCtrl,
+              onChanged: (_) => setState(() {}),
               onSubmitted: (_) => _loadData(),
               decoration: InputDecoration(
-                hintText: 'بحث في المصروفات أو الملاحظات...',
+                hintText: 'بحث باسم المصروف أو الملاحظات أو المحفظة...',
                 prefixIcon: const Icon(Icons.search),
-                suffixIcon: IconButton(icon: const Icon(Icons.send), onPressed: _loadData),
+                suffixIcon: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (_searchCtrl.text.isNotEmpty)
+                      IconButton(
+                        icon: const Icon(Icons.clear, size: 18),
+                        onPressed: () {
+                          _searchCtrl.clear();
+                          setState(() {});
+                          _loadData();
+                        },
+                      ),
+                    IconButton(icon: const Icon(Icons.send), onPressed: _loadData),
+                  ],
+                ),
               ),
             ),
           ),
@@ -390,16 +629,18 @@ class _ExpensesScreenState extends State<ExpensesScreen> {
                 ? const Center(child: CircularProgressIndicator())
                 : RefreshIndicator(
                     onRefresh: _loadData,
-                    child: _expenses.isEmpty
+                    child: list.isEmpty
                         ? const Center(child: Text('لا توجد مصروفات مطابقة'))
                         : ListView.builder(
                             padding: const EdgeInsets.fromLTRB(12, 2, 12, 84),
-                            itemCount: _expenses.length,
+                            itemCount: list.length,
                             itemBuilder: (_, i) {
-                              final e = _expenses[i];
+                              final e = list[i];
                               final id = Fmt.toInt(e['id']);
                               final isCancelled = (e['status'] ?? 'active').toString() == 'cancelled';
                               final isGa = e['expense_type'] == 'ga';
+                              final wName = (e['wallet_name'] ?? '').toString();
+                              final pmTxt = _paymentLabel((e['payment_method'] ?? 'cash').toString(), wName);
                               return Card(
                                 child: ListTile(
                                   leading: CircleAvatar(
@@ -415,20 +656,33 @@ class _ExpensesScreenState extends State<ExpensesScreen> {
                                     ),
                                   ),
                                   subtitle: Text(
-                                    '${isGa ? 'إداري' : 'تشغيلي'} • ${e['payment_method'] == 'wallet' ? 'محفظة' : (e['payment_method'] == 'mixed' ? 'مختلط' : 'نقداً')} • ${Fmt.dateShort(e['created_at'])}',
+                                    '${isGa ? 'إداري' : 'تشغيلي'} • $pmTxt • ${Fmt.dateShort(e['created_at'])}',
                                     style: const TextStyle(fontSize: 12),
                                   ),
                                   trailing: Row(
                                     mainAxisSize: MainAxisSize.min,
                                     children: [
-                                      Text(Fmt.money(e['amount']),
-                                          style: const TextStyle(fontWeight: FontWeight.w900, color: AppTheme.danger)),
-                                      if (!isCancelled)
-                                        IconButton(
-                                          tooltip: 'إلغاء',
-                                          icon: const Icon(Icons.cancel_outlined, size: 20, color: Colors.grey),
-                                          onPressed: () => _cancelExpense(id),
+                                      Text(
+                                        Fmt.money(e['amount']),
+                                        style: TextStyle(
+                                          fontWeight: FontWeight.w900,
+                                          color: isCancelled ? Colors.grey : AppTheme.danger,
                                         ),
+                                      ),
+                                      if (!isCancelled && id > 0) ...[
+                                        IconButton(
+                                          tooltip: 'تعديل المصروف',
+                                          visualDensity: VisualDensity.compact,
+                                          icon: const Icon(Icons.edit_outlined, size: 19, color: AppTheme.primary),
+                                          onPressed: () => _openAddExpenseSheet(existing: e),
+                                        ),
+                                        IconButton(
+                                          tooltip: 'إلغاء المصروف',
+                                          visualDensity: VisualDensity.compact,
+                                          icon: const Icon(Icons.cancel_outlined, size: 19, color: AppTheme.danger),
+                                          onPressed: () => _cancelExpense(id, (e['name'] ?? '').toString()),
+                                        ),
+                                      ],
                                     ],
                                   ),
                                 ),
@@ -442,21 +696,21 @@ class _ExpensesScreenState extends State<ExpensesScreen> {
     );
   }
 
-  Widget _summaryChip(String label, String val, Color color) {
+  Widget _summaryChip(String title, String val, Color col) {
     return Expanded(
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
         decoration: BoxDecoration(
-          color: color.withOpacity(0.1),
+          color: col.withOpacity(0.09),
           borderRadius: BorderRadius.circular(12),
-          border: Border.all(color: color.withOpacity(0.25)),
+          border: Border.all(color: col.withOpacity(0.2)),
         ),
         child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text(label, style: TextStyle(fontSize: 11, color: color, fontWeight: FontWeight.w700)),
+            Text(title, style: TextStyle(fontSize: 11, color: col, fontWeight: FontWeight.w700)),
             const SizedBox(height: 2),
-            Text(val, maxLines: 1, overflow: TextOverflow.ellipsis,
-                style: TextStyle(fontSize: 14, color: color, fontWeight: FontWeight.w900)),
+            Text(val, style: TextStyle(fontSize: 14, color: col, fontWeight: FontWeight.w900), maxLines: 1, overflow: TextOverflow.ellipsis),
           ],
         ),
       ),

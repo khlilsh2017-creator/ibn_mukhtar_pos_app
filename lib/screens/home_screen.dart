@@ -4,6 +4,7 @@ import '../core/app_theme.dart';
 import '../core/formatters.dart';
 import '../core/notification_service.dart';
 import '../widgets/notifications_sheet.dart';
+import 'drivers_screen.dart';
 import 'server_settings_screen.dart';
 
 class HomeScreen extends StatefulWidget {
@@ -385,6 +386,8 @@ class _HomeScreenState extends State<HomeScreen> {
                         _actionTile(Icons.account_balance, AppTheme.success, 'الصندوق والمحافظ', () => widget.onNavigateTab(4)),
                         _actionTile(Icons.store_mall_directory_outlined, AppTheme.accent, 'الموردون',
                             () => widget.onNavigateTab(5)),
+                        _actionTile(Icons.delivery_dining, Colors.teal, 'المناديب والتسوية',
+                            () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const DriversScreen()))),
                       ],
                     ),
                     const SizedBox(height: 20),
