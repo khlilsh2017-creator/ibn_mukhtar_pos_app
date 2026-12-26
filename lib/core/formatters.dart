@@ -3,10 +3,17 @@ import 'package:intl/intl.dart';
 class Fmt {
   static final NumberFormat _numFmt = NumberFormat('#,##0.##', 'en_US');
 
-  static String money(dynamic value, {String currency = ''}) {
+  static String money(dynamic value, {String currency = '', String? symbol}) {
     final n = toDouble(value);
     final formatted = _numFmt.format(n);
-    return currency.isEmpty ? formatted : '$formatted $currency';
+    final curr = symbol ?? currency;
+    return curr.isEmpty ? formatted : '$formatted $curr';
+  }
+
+  static String qty(dynamic value) {
+    final n = toDouble(value);
+    if (n == n.roundToDouble()) return n.toInt().toString();
+    return _numFmt.format(n);
   }
 
   static double toDouble(dynamic v, [double fallback = 0.0]) {
