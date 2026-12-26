@@ -374,10 +374,12 @@ class ApiClient {
     }
   }
 
-  Future<List<Map<String, dynamic>>> searchProductsRemote(String query) async {
+  Future<List<Map<String, dynamic>>> searchProductsRemote(String query, {bool includeArchived = false}) async {
     final q = query.trim();
     if (q.isEmpty) return [];
-    final res = await get('/products', query: {'search': q, 'limit': 60}, retries: 1);
+    final params = <String, dynamic>{'search': q, 'limit': 60};
+    if (includeArchived) params['include_archived'] = 1;
+    final res = await get('/products', query: params, retries: 1);
     return extractList(res);
   }
 
