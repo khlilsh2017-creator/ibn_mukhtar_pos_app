@@ -981,8 +981,8 @@ class _SupplierDetailSheetState extends State<_SupplierDetailSheet> with SingleT
     final api = ApiClient.instance;
     try {
       final res = await Future.wait([
-        api.get('/suppliers/statement', query: {'supplier_id': id, 'limit': 500}).catchError((_) => {}),
-        api.get('/suppliers/purchase-invoices', query: {'supplier_id': id}).catchError((_) => []),
+        api.get('/suppliers/statement', query: {'supplier_id': id, 'period': 'all', 'limit': 200}).catchError((_) => {}),
+        api.get('/suppliers/purchase-invoices', query: {'supplier_id': id, 'period': 'all', 'limit': 200}).catchError((_) => []),
         api.get('/suppliers/remaining-stock', query: {'supplier_id': id}).catchError((_) => []),
       ]);
       if (!mounted) return;

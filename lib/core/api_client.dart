@@ -25,6 +25,10 @@ class ApiClient {
   static const _keyUseLan = 'pos_use_lan';
   static const _keyToken = 'pos_jwt_token';
   static const _keyUserJson = 'pos_user_json';
+  static const _keyShopName = 'pos_shop_name';
+  static const _keyShopPhone = 'pos_shop_phone';
+  static const _keyShopAddress = 'pos_shop_address';
+  static const _keyInvoiceFooter = 'pos_invoice_footer';
 
   final FlutterSecureStorage _secure = const FlutterSecureStorage();
   final http.Client _http = http.Client();
@@ -38,6 +42,13 @@ class ApiClient {
   bool _useLan = false;
   String? _token;
   Map<String, dynamic>? _currentUser;
+  String shopName = 'لمسات منزلية';
+  String shopPhone = '';
+  String shopAddress = '';
+  String invoiceFooter = '';
+  bool allowNegativeStock = false;
+  bool allowBelowCost = false;
+  bool _shopSettingsLoaded = false;
 
   String get tunnelUrl => _tunnelUrl;
   String get lanUrl => _lanUrl;
@@ -77,6 +88,41 @@ class ApiClient {
         _currentUser = jsonDecode(userStr) as Map<String, dynamic>;
       } catch (_) {}
     }
+    final savedShop = prefs.getString(_keyShopName);
+    if (savedShop != null && savedShop.trim().isNotEmpty) shopName = savedShop.trim();
+    shopPhone = prefs.getString(_keyShopPhone) ?? '';
+    shopAddress = prefs.getString(_keyShopAddress) ?? '';
+    invoiceFooter = prefs.getString(_keyInvoiceFooter) ?? '';
+  }
+
+  /// Fetches shop identity (name, phone, address, footer) from GET /settings and caches locally.
+  Future<void> loadShopSettings({bool force = false}) async {
+    if (_shopSettingsLoaded && !force) return;
+    if (!isLoggedIn) return;
+    try {
+      final res = await get('/settings', retries: 1);
+      final map = (res is Map && res['settings'] is Map)
+          ? Map<String, dynamic>.from(res['settings'])
+          : (res is Map ? Map<String, dynamic>.from(res) : <String, dynamic>{});
+      final name = (map['shop_name'] ?? map['store_name'] ?? '').toString().trim();
+      final phone = (map['shop_phone'] ?? map['store_phone'] ?? '').toString().trim();
+      final addr = (map['shop_address'] ?? map['store_address'] ?? '').toString().trim();
+      final footer = (map['invoice_footer'] ?? '').toString().trim();
+      final prefs = await SharedPreferences.getInstance();
+      if (name.isNotEmpty) {
+        shopName = name;
+        await prefs.setString(_keyShopName, name);
+      }
+      shopPhone = phone;
+      shopAddress = addr;
+      invoiceFooter = footer;
+      await prefs.setString(_keyShopPhone, phone);
+      await prefs.setString(_keyShopAddress, addr);
+      await prefs.setString(_keyInvoiceFooter, footer);
+      allowNegativeStock = map['allow_negative_stock'] == '1' || map['allow_negative_stock'] == true || map['allow_negative_stock'] == 1;
+      allowBelowCost = map['allow_below_cost'] == '1' || map['allow_below_cost'] == true || map['allow_below_cost'] == 1;
+      _shopSettingsLoaded = true;
+    } catch (_) {}
   }
 
   Future<void> saveServerConfig({
@@ -256,8 +302,9 @@ class ApiClient {
   /// - Fetches page 1 (250 items) fast, then loads remaining pages (300/page) silently in background.
   Future<List<Map<String, dynamic>>> fetchProductsProgressive({
     required void Function(List<Map<String, dynamic>> items, bool isDone, bool fromCache) onUpdate,
+    bool includeArchived = false,
   }) async {
-    const cacheKey = 'products_catalog';
+    final cacheKey = includeArchived ? 'products_catalog_all' : 'products_catalog';
     final cachedRaw = await loadCache(cacheKey);
     final cachedList = extractList(cachedRaw);
     if (cachedList.isNotEmpty) {
@@ -286,7 +333,7 @@ class ApiClient {
     try {
       const firstLimit = 250;
       const nextLimit = 300;
-      final firstRes = await get('/products', query: {'page': 1, 'limit': firstLimit}, retries: 2);
+      final firstRes = await get('/products', query: {'page': 1, 'limit': firstLimit, if (includeArchived) 'archived': 'all'}, retries: 2);
       final firstList = extractList(firstRes);
       addChunk(firstList);
 
@@ -300,7 +347,7 @@ class ApiClient {
 
       for (int page = 2; page <= 15; page++) {
         try {
-          final res = await get('/products', query: {'page': page, 'limit': nextLimit}, retries: 1);
+          final res = await get('/products', query: {'page': page, 'limit': nextLimit, if (includeArchived) 'archived': 'all'}, retries: 1);
           final chunk = extractList(res);
           if (chunk.isEmpty) break;
           addChunk(chunk);

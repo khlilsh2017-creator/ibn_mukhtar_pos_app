@@ -22,6 +22,7 @@ class _CashWalletsScreenState extends State<CashWalletsScreen> with SingleTicker
   List<Map<String, dynamic>> _currencies = [];
   double _cashBaseTotal = 0;
   double _walletsBaseTotal = 0;
+  String _txFilter = 'all'; // all, cash, wallet, in, out
 
   @override
   void initState() {
@@ -52,9 +53,13 @@ class _CashWalletsScreenState extends State<CashWalletsScreen> with SingleTicker
           ? (cashMap['balances'] as List).whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList()
           : <Map<String, dynamic>>[];
 
-      double cTotal = 0;
-      for (final b in cashBals) {
-        cTotal += Fmt.toDouble(b['balance_base_book'] ?? b['balance_base_current'] ?? b['balance']);
+      double cTotal = (cashMap is Map)
+          ? Fmt.toDouble(cashMap['total_base'] ?? cashMap['totalBase'])
+          : 0.0;
+      if (cTotal == 0 && cashBals.isNotEmpty) {
+        for (final b in cashBals) {
+          cTotal += Fmt.toDouble(b['balance_base'] ?? b['balance_base_book'] ?? b['balance_base_current'] ?? b['balance']);
+        }
       }
 
       final walls = ApiClient.extractList(res[2]);
@@ -87,8 +92,8 @@ class _CashWalletsScreenState extends State<CashWalletsScreen> with SingleTicker
     }
   }
 
-  void _openTransferSheet() {
-    String type = 'cash_in';
+  void _openTransferSheet({String initialType = 'cash_in'}) {
+    String type = initialType;
     int? fromWalletId = _wallets.isNotEmpty ? Fmt.toInt(_wallets.first['id']) : null;
     int? toWalletId = _wallets.length > 1 ? Fmt.toInt(_wallets[1]['id']) : fromWalletId;
     int? currencyId = _currencies.isNotEmpty ? Fmt.toInt(_currencies.first['id']) : null;
@@ -339,29 +344,81 @@ class _CashWalletsScreenState extends State<CashWalletsScreen> with SingleTicker
     );
   }
 
+  Widget _quickOpBtn(String label, IconData icon, Color color, String opType) {
+    return Expanded(
+      child: InkWell(
+        borderRadius: BorderRadius.circular(12),
+        onTap: () => _openTransferSheet(initialType: opType),
+        child: Container(
+          padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 4),
+          decoration: BoxDecoration(
+            color: color.withOpacity(0.1),
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: color.withOpacity(0.28)),
+          ),
+          child: Column(
+            children: [
+              Icon(icon, color: color, size: 20),
+              const SizedBox(height: 4),
+              Text(label, style: TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: color), textAlign: TextAlign.center),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildCashTab() {
     return RefreshIndicator(
       onRefresh: _loadData,
       child: ListView(
         padding: const EdgeInsets.fromLTRB(12, 12, 12, 84),
         children: [
+          Row(
+            children: [
+              _quickOpBtn('توريد للصندوق', Icons.arrow_downward, AppTheme.success, 'cash_in'),
+              const SizedBox(width: 6),
+              _quickOpBtn('سحب لمحفظة', Icons.arrow_upward, AppTheme.danger, 'cash_out'),
+              const SizedBox(width: 6),
+              _quickOpBtn('تحويل محافظ', Icons.swap_horiz, AppTheme.primary, 'wallet_to_wallet'),
+              const SizedBox(width: 6),
+              _quickOpBtn('مصارفة', Icons.currency_exchange, AppTheme.purple, 'cash_exchange'),
+            ],
+          ),
+          const SizedBox(height: 14),
           const Text('أرصدة الصندوق النقدي', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 15)),
           const SizedBox(height: 8),
           if (_cashBalances.isEmpty)
             const Card(child: ListTile(title: Text('لا توجد أرصدة نقدية')))
           else
-            ..._cashBalances.map((b) => Card(
-                  child: ListTile(
-                    leading: const CircleAvatar(
-                      backgroundColor: Color(0xFFD1FAE5),
-                      child: Icon(Icons.payments_outlined, color: AppTheme.success),
-                    ),
-                    title: Text((b['code'] ?? b['currency_name'] ?? '').toString(), style: const TextStyle(fontWeight: FontWeight.w800)),
-                    subtitle: Text('سعر الصرف: ${Fmt.money(b['rate_to_base'])}'),
-                    trailing: Text(Fmt.money(b['balance']),
-                        style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w900, color: AppTheme.success)),
+            ..._cashBalances.map((b) {
+              final bal = Fmt.toDouble(b['balance']);
+              final balBase = Fmt.toDouble(b['balance_base'] ?? b['balance_base_current']);
+              final code = (b['code'] ?? b['currency_name'] ?? '').toString();
+              return Card(
+                child: ListTile(
+                  leading: const CircleAvatar(
+                    backgroundColor: Color(0xFFD1FAE5),
+                    child: Icon(Icons.payments_outlined, color: AppTheme.success),
                   ),
-                )),
+                  title: Text(code, style: const TextStyle(fontWeight: FontWeight.w800)),
+                  subtitle: Text(
+                    balBase > 0 && balBase != bal
+                        ? 'المعادل بالعملة الأساسية: ${Fmt.money(balBase)}'
+                        : 'رصيد نقدي متاح بالصندوق',
+                    style: const TextStyle(fontSize: 11.5),
+                  ),
+                  trailing: Text(
+                    '${Fmt.money(bal, symbol: '')} $code',
+                    style: TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.w900,
+                      color: bal >= 0 ? AppTheme.success : AppTheme.danger,
+                    ),
+                  ),
+                ),
+              );
+            }),
           const SizedBox(height: 16),
           const Text('أسعار الصرف المعتمدة', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 15)),
           const SizedBox(height: 8),
@@ -443,43 +500,111 @@ class _CashWalletsScreenState extends State<CashWalletsScreen> with SingleTicker
     );
   }
 
+  static String _arTxType(String raw) {
+    switch (raw.toLowerCase()) {
+      case 'deposit':
+      case 'in':
+      case 'cash_in':
+        return 'إيداع / توريد';
+      case 'withdraw':
+      case 'out':
+      case 'cash_out':
+        return 'سحب / صرف';
+      case 'open':
+        return 'رصيد افتتاحي';
+      case 'credit':
+        return 'دائن (+)';
+      case 'debit':
+        return 'مدين (-)';
+      case 'transfer':
+      case 'wallet_to_wallet':
+        return 'تحويل بين المحافظ';
+      case 'cash_exchange':
+      case 'exchange':
+        return 'مصارفة عملات';
+      default:
+        return raw;
+    }
+  }
+
   Widget _buildAllTxTab() {
     final combined = [
-      ..._cashTx.map((e) => {...e, '_src': 'صندوق'}),
-      ..._walletTx.map((e) => {...e, '_src': (e['wallet_name'] ?? 'محفظة').toString()}),
+      ..._cashTx.map((e) => {...e, '_src': 'صندوق', '_isCash': true}),
+      ..._walletTx.map((e) => {...e, '_src': (e['wallet_name'] ?? 'محفظة').toString(), '_isCash': false}),
     ];
     combined.sort((a, b) => (b['created_at'] ?? '').toString().compareTo((a['created_at'] ?? '').toString()));
 
-    return RefreshIndicator(
-      onRefresh: _loadData,
-      child: combined.isEmpty
-          ? const Center(child: Text('لا توجد حركات مسجلة'))
-          : ListView.builder(
-              padding: const EdgeInsets.fromLTRB(12, 10, 12, 84),
-              itemCount: combined.length,
-              itemBuilder: (_, i) {
-                final tx = combined[i];
-                final isIn = ['deposit', 'open', 'in', 'credit'].contains((tx['type'] ?? '').toString());
-                return Card(
-                  child: ListTile(
-                    dense: true,
-                    leading: CircleAvatar(
-                      radius: 16,
-                      backgroundColor: (isIn ? AppTheme.success : AppTheme.danger).withOpacity(0.12),
-                      child: Icon(isIn ? Icons.arrow_downward : Icons.arrow_upward,
-                          size: 16, color: isIn ? AppTheme.success : AppTheme.danger),
-                    ),
-                    title: Text('${tx['_src']} — ${tx['description'] ?? tx['note'] ?? tx['type'] ?? ''}',
-                        style: const TextStyle(fontWeight: FontWeight.w700)),
-                    subtitle: Text(Fmt.dateShort(tx['created_at'])),
-                    trailing: Text(
-                      '${isIn ? '+' : '-'}${Fmt.money(tx['amount'])} ${tx['currency_code'] ?? ''}',
-                      style: TextStyle(fontWeight: FontWeight.w900, color: isIn ? AppTheme.success : AppTheme.danger),
-                    ),
+    final filtered = combined.where((tx) {
+      final isIn = ['deposit', 'open', 'in', 'credit', 'cash_in'].contains((tx['type'] ?? '').toString().toLowerCase());
+      if (_txFilter == 'cash') return tx['_isCash'] == true;
+      if (_txFilter == 'wallet') return tx['_isCash'] == false;
+      if (_txFilter == 'in') return isIn;
+      if (_txFilter == 'out') return !isIn;
+      return true;
+    }).toList();
+
+    Widget chip(String key, String label) => Padding(
+          padding: const EdgeInsets.only(left: 6),
+          child: ChoiceChip(
+            label: Text(label, style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700)),
+            selected: _txFilter == key,
+            onSelected: (_) => setState(() => _txFilter = key),
+          ),
+        );
+
+    return Column(
+      children: [
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+          child: Row(
+            children: [
+              chip('all', 'الكل (${combined.length})'),
+              chip('cash', 'الصندوق (${_cashTx.length})'),
+              chip('wallet', 'المحافظ (${_walletTx.length})'),
+              chip('in', 'وارد (+)'),
+              chip('out', 'صادر (-)'),
+            ],
+          ),
+        ),
+        Expanded(
+          child: RefreshIndicator(
+            onRefresh: _loadData,
+            child: filtered.isEmpty
+                ? const Center(child: Text('لا توجد حركات مطابقة'))
+                : ListView.builder(
+                    padding: const EdgeInsets.fromLTRB(12, 6, 12, 84),
+                    itemCount: filtered.length,
+                    itemBuilder: (_, i) {
+                      final tx = filtered[i];
+                      final rawType = (tx['type'] ?? '').toString();
+                      final isIn = ['deposit', 'open', 'in', 'credit', 'cash_in'].contains(rawType.toLowerCase());
+                      final desc = (tx['description'] ?? tx['note'] ?? '').toString().trim();
+                      final label = desc.isNotEmpty ? desc : _arTxType(rawType);
+                      return Card(
+                        child: ListTile(
+                          dense: true,
+                          leading: CircleAvatar(
+                            radius: 16,
+                            backgroundColor: (isIn ? AppTheme.success : AppTheme.danger).withOpacity(0.12),
+                            child: Icon(isIn ? Icons.arrow_downward : Icons.arrow_upward,
+                                size: 16, color: isIn ? AppTheme.success : AppTheme.danger),
+                          ),
+                          title: Text('${tx['_src']} - $label',
+                              style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13.5)),
+                          subtitle: Text('${_arTxType(rawType)} | ${Fmt.dateShort(tx['created_at'])}',
+                              style: const TextStyle(fontSize: 11.5)),
+                          trailing: Text(
+                            '${isIn ? '+' : '-'}${Fmt.money(tx['amount'])} ${tx['currency_code'] ?? ''}',
+                            style: TextStyle(fontWeight: FontWeight.w900, color: isIn ? AppTheme.success : AppTheme.danger),
+                          ),
+                        ),
+                      );
+                    },
                   ),
-                );
-              },
-            ),
+          ),
+        ),
+      ],
     );
   }
 }

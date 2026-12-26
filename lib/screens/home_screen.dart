@@ -10,12 +10,16 @@ import 'server_settings_screen.dart';
 class HomeScreen extends StatefulWidget {
   final ValueChanged<int> onNavigateTab;
   final VoidCallback onOpenAddOrder;
+  final VoidCallback? onOpenSale;
+  final VoidCallback? onOpenDrawer;
   final VoidCallback onLogout;
 
   const HomeScreen({
     super.key,
     required this.onNavigateTab,
     required this.onOpenAddOrder,
+    this.onOpenSale,
+    this.onOpenDrawer,
     required this.onLogout,
   });
 
@@ -78,7 +82,7 @@ class _HomeScreenState extends State<HomeScreen> {
         cashTotal = Fmt.toDouble(cashRes['total_base'] ?? cashRes['totalBase'] ?? cashRes['balance']);
         if (cashTotal == 0 && cashRes['balances'] is List) {
           for (final b in cashRes['balances']) {
-            cashTotal += Fmt.toDouble(b['balance_base_book'] ?? b['balance_base_current'] ?? b['balance']);
+            cashTotal += Fmt.toDouble(b['balance_base'] ?? b['balance_base_book'] ?? b['balance_base_current'] ?? b['balance']);
           }
         }
       }
@@ -187,6 +191,12 @@ class _HomeScreenState extends State<HomeScreen> {
                   children: [
                     Row(
                       children: [
+                        if (widget.onOpenDrawer != null)
+                          IconButton(
+                            tooltip: 'القائمة الجانبية',
+                            icon: const Icon(Icons.menu, color: Colors.white),
+                            onPressed: widget.onOpenDrawer,
+                          ),
                         ClipRRect(
                           borderRadius: BorderRadius.circular(12),
                           child: Image.asset(
@@ -209,7 +219,7 @@ class _HomeScreenState extends State<HomeScreen> {
                                 style: const TextStyle(color: Colors.white, fontSize: 17, fontWeight: FontWeight.w800),
                               ),
                               Text(
-                                'إدارة لمسات منزلية • ${ApiClient.instance.useLan ? "شبكة محلية" : "Cloudflare"}',
+                                '${ApiClient.instance.shopName} - ${ApiClient.instance.useLan ? "شبكة محلية" : "سحابي"}',
                                 style: const TextStyle(color: Colors.white70, fontSize: 12),
                               ),
                             ],
@@ -281,9 +291,9 @@ class _HomeScreenState extends State<HomeScreen> {
                               foregroundColor: AppTheme.primary,
                               padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
                             ),
-                            onPressed: () => widget.onNavigateTab(1),
-                            icon: const Icon(Icons.qr_code_scanner, size: 18),
-                            label: const Text('بيع سريع'),
+                            onPressed: widget.onOpenAddOrder,
+                            icon: const Icon(Icons.add_shopping_cart, size: 18),
+                            label: const Text('طلب جديد'),
                           ),
                         ],
                       ),
@@ -319,7 +329,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       childAspectRatio: 1.42,
                       children: [
                         _kpiCard('مبيعات اليوم', Fmt.money(_todaySalesTotal), '$_todaySalesCount فاتورة',
-                            Icons.point_of_sale, AppTheme.primary, () => widget.onNavigateTab(1)),
+                            Icons.point_of_sale, AppTheme.primary, () => widget.onOpenSale?.call()),
                         _kpiCard('طلبات الإنترنت', '$_activeOnlineOrders نشط', '$_newOnlineOrders طلب جديد',
                             Icons.local_shipping_outlined, AppTheme.warning, () => widget.onNavigateTab(2)),
                         _kpiCard('رصيد الصندوق', Fmt.money(_cashBaseTotal), 'النقد المتاح',
@@ -379,8 +389,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       mainAxisSpacing: 10,
                       childAspectRatio: 2.15,
                       children: [
-                        _actionTile(Icons.point_of_sale, AppTheme.primary, 'نقطة البيع', () => widget.onNavigateTab(1)),
-                        _actionTile(Icons.add_shopping_cart, AppTheme.warning, 'طلب إنترنت جديد', widget.onOpenAddOrder),
+                        _actionTile(Icons.add_shopping_cart, AppTheme.primary, 'إنشاء طلب إنترنت', widget.onOpenAddOrder),
                         _actionTile(Icons.local_shipping, AppTheme.purple, 'إدارة الطلبات', () => widget.onNavigateTab(2)),
                         _actionTile(Icons.receipt_long, AppTheme.danger, 'المصروفات', () => widget.onNavigateTab(3)),
                         _actionTile(Icons.account_balance, AppTheme.success, 'الصندوق والمحافظ', () => widget.onNavigateTab(4)),
@@ -388,6 +397,8 @@ class _HomeScreenState extends State<HomeScreen> {
                             () => widget.onNavigateTab(5)),
                         _actionTile(Icons.delivery_dining, Colors.teal, 'المناديب والتسوية',
                             () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const DriversScreen()))),
+                        _actionTile(Icons.point_of_sale, Colors.blueGrey, 'نقطة البيع (إضافية)',
+                            () => widget.onOpenSale?.call()),
                       ],
                     ),
                     const SizedBox(height: 20),
