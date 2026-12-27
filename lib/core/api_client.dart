@@ -297,9 +297,11 @@ class ApiClient {
     throw ApiException(0, 'تعذر الاتصال بالخادم');
   }
 
-  /// Progressive smooth product loading:
-  /// - Immediately returns cached products (if any) so UI opens with zero delay.
-  /// - Fetches page 1 (250 items) fast, then loads remaining pages (300/page) silently in background.
+  /// Full smooth product loading (matches the cloud web app):
+  /// - Immediately shows cached products (if any) so UI opens with zero delay.
+  /// - Fetches all products in one request (`limit=5000` + `include_archived=1` when requested)
+  ///   so no products are ever skipped due to mismatched page limits.
+  /// - If the server caps a page size, safely continues with consistent pagination.
   Future<List<Map<String, dynamic>>> fetchProductsProgressive({
     required void Function(List<Map<String, dynamic>> items, bool isDone, bool fromCache) onUpdate,
     bool includeArchived = false,
@@ -314,48 +316,79 @@ class ApiClient {
     final Map<int, Map<String, dynamic>> byId = {};
     final List<Map<String, dynamic>> merged = [];
 
-    void addChunk(List<Map<String, dynamic>> chunk) {
+    int addChunk(List<Map<String, dynamic>> chunk) {
+      int added = 0;
       for (final p in chunk) {
         final id = int.tryParse((p['id'] ?? '').toString()) ?? 0;
         if (id > 0) {
           if (!byId.containsKey(id)) {
             byId[id] = p;
             merged.add(p);
+            added++;
           } else {
+            final idx = merged.indexWhere((e) => (int.tryParse((e['id'] ?? '').toString()) ?? 0) == id);
+            if (idx >= 0) merged[idx] = p;
             byId[id] = p;
           }
         } else {
           merged.add(p);
+          added++;
         }
       }
+      return added;
     }
 
     try {
-      const firstLimit = 250;
-      const nextLimit = 300;
-      final firstRes = await get('/products', query: {'page': 1, 'limit': firstLimit, if (includeArchived) 'archived': 'all'}, retries: 2);
+      const bulkLimit = 5000;
+      final baseQuery = <String, dynamic>{
+        'limit': bulkLimit,
+        if (includeArchived) 'include_archived': 1,
+      };
+      final firstRes = await get('/products', query: {...baseQuery, 'page': 1}, retries: 2);
       final firstList = extractList(firstRes);
       addChunk(firstList);
 
-      if (firstList.length < firstLimit) {
+      // Extract total count if the backend returns pagination metadata
+      int? totalFromServer;
+      if (firstRes is Map) {
+        final rawTotal = firstRes['total'] ?? firstRes['total_count'] ?? (firstRes['pagination'] is Map ? firstRes['pagination']['total'] : null);
+        if (rawTotal != null) totalFromServer = int.tryParse(rawTotal.toString());
+      }
+
+      // Done if backend returned fewer than limit and not capped below totalFromServer
+      final serverCapped = totalFromServer != null && merged.length < totalFromServer;
+      if (!serverCapped && firstList.length < bulkLimit) {
         onUpdate(List<Map<String, dynamic>>.from(merged), true, false);
-        unawaited(saveCache(cacheKey, merged));
+        if (merged.isNotEmpty) {
+          unawaited(saveCache(cacheKey, merged));
+        }
         return merged;
       }
 
+      // Otherwise, paginate with the EXACT page size the server returned so zero rows are skipped
+      final pageSize = firstList.isNotEmpty ? firstList.length : 500;
       onUpdate(List<Map<String, dynamic>>.from(merged), false, false);
 
-      for (int page = 2; page <= 15; page++) {
+      for (int page = 2; page <= 30; page++) {
         try {
-          final res = await get('/products', query: {'page': page, 'limit': nextLimit, if (includeArchived) 'archived': 'all'}, retries: 1);
+          final res = await get(
+            '/products',
+            query: {
+              'page': page,
+              'limit': pageSize,
+              if (includeArchived) 'include_archived': 1,
+            },
+            retries: 1,
+          );
           final chunk = extractList(res);
           if (chunk.isEmpty) break;
-          addChunk(chunk);
-          final done = chunk.length < nextLimit;
+          final added = addChunk(chunk);
+          if (added == 0) break; // Backend ignored `page`; avoid infinite duplicate loop
+          final reachedTotal = totalFromServer != null && merged.length >= totalFromServer;
+          final done = reachedTotal || chunk.length < pageSize;
           onUpdate(List<Map<String, dynamic>>.from(merged), done, false);
           if (done) break;
         } catch (_) {
-          // Keep whatever pages succeeded so far without breaking the catalog
           break;
         }
       }
