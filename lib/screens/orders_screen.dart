@@ -311,6 +311,36 @@ class _OrdersScreenState extends State<OrdersScreen> {
                           },
                         ),
                       ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: OutlinedButton.icon(
+                          icon: const Icon(Icons.image_outlined, size: 18),
+                          label: const Text('صورة'),
+                          onPressed: () async {
+                            await ensureOrderDetails(setSheetState, ctx);
+                            final bytes = await PdfInvoiceService.buildInvoicePdf(
+                              title: 'فاتورة طلب إنترنت',
+                              invoiceNumber: '#$id',
+                              dateStr: Fmt.dateShort(fullOrder['created_at']),
+                              customerName: (fullOrder['customer_name'] ?? '').toString(),
+                              customerPhone: phone,
+                              customerAddress: '${fullOrder['governorate'] ?? ''} - ${fullOrder['customer_address'] ?? ''}',
+                              paymentMethod: (fullOrder['payment_method'] ?? '').toString(),
+                              driverName: (fullOrder['driver_name'] ?? '').toString(),
+                              statusText: (fullOrder['status'] ?? status).toString(),
+                              items: orderItems,
+                              subTotal: Fmt.toDouble(fullOrder['subtotal'] ?? total),
+                              discount: Fmt.toDouble(fullOrder['discount']),
+                              deliveryFee: Fmt.toDouble(fullOrder['delivery_fee']),
+                              grandTotal: Fmt.toDouble(fullOrder['total_amount'] ?? total),
+                              paidAmount: Fmt.toDouble(fullOrder['paid_amount'] ?? fullOrder['prepaid_paid'] ?? paid),
+                              notes: (fullOrder['notes'] ?? '').toString(),
+                              statusLog: statusLog,
+                            );
+                            await PdfInvoiceService.saveAndShareAsImage(bytes, 'order_$id');
+                          },
+                        ),
+                      ),
                     ],
                   ),
                   if (isOperational) ...[

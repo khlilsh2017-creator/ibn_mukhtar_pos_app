@@ -1,8 +1,10 @@
+import 'dart:io';
 import 'dart:typed_data';
 import 'package:flutter/services.dart';
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 import 'package:printing/printing.dart';
+import 'package:share_plus/share_plus.dart';
 import 'api_client.dart';
 import 'formatters.dart';
 
@@ -458,46 +460,46 @@ class PdfInvoiceService {
             pw.SizedBox(height: 12),
           ],
 
-          // Items Table
+          // Items Table (pw.Table lays out columns L->R, so reversed order renders RTL: # -> الصنف -> الكمية -> السعر -> [الخصم] -> الإجمالي)
           pw.Table(
             border: pw.TableBorder.all(color: PdfColor.fromHex('#CBD5E1'), width: 0.7),
             columnWidths: hasAnyItemDiscount
                 ? const {
-                    0: pw.FixedColumnWidth(26),
-                    1: pw.FlexColumnWidth(3.5),
-                    2: pw.FixedColumnWidth(48),
-                    3: pw.FixedColumnWidth(64),
-                    4: pw.FixedColumnWidth(64),
-                    5: pw.FixedColumnWidth(76),
+                    0: pw.FixedColumnWidth(76),
+                    1: pw.FixedColumnWidth(64),
+                    2: pw.FixedColumnWidth(64),
+                    3: pw.FixedColumnWidth(48),
+                    4: pw.FlexColumnWidth(3.5),
+                    5: pw.FixedColumnWidth(26),
                   }
                 : const {
-                    0: pw.FixedColumnWidth(28),
-                    1: pw.FlexColumnWidth(4),
+                    0: pw.FixedColumnWidth(84),
+                    1: pw.FixedColumnWidth(72),
                     2: pw.FixedColumnWidth(54),
-                    3: pw.FixedColumnWidth(72),
-                    4: pw.FixedColumnWidth(84),
+                    3: pw.FlexColumnWidth(4),
+                    4: pw.FixedColumnWidth(28),
                   },
             children: [
               pw.TableRow(
                 decoration: pw.BoxDecoration(color: PdfColor.fromHex('#1E293B')),
                 children: [
-                  _th('#'),
-                  _th('الصنف والتفاصيل'),
-                  _th('الكمية'),
-                  _th('السعر'),
-                  if (hasAnyItemDiscount) _th('الخصم'),
                   _th('الإجمالي'),
+                  if (hasAnyItemDiscount) _th('الخصم'),
+                  _th('السعر'),
+                  _th('الكمية'),
+                  _th('الصنف والتفاصيل'),
+                  _th('#'),
                 ],
               ),
               if (normalizedItems.isEmpty)
                 pw.TableRow(
                   children: [
-                    _td('-'),
-                    _td('لا توجد أصناف مسجلة في هذه الفاتورة'),
-                    _td('-'),
-                    _td('-'),
-                    if (hasAnyItemDiscount) _td('-'),
-                    _td('-'),
+                    _td('-', align: pw.TextAlign.center),
+                    if (hasAnyItemDiscount) _td('-', align: pw.TextAlign.center),
+                    _td('-', align: pw.TextAlign.center),
+                    _td('-', align: pw.TextAlign.center),
+                    _td('لا توجد أصناف مسجلة في هذه الفاتورة', align: pw.TextAlign.right),
+                    _td('-', align: pw.TextAlign.center),
                   ],
                 )
               else
@@ -510,14 +512,23 @@ class PdfInvoiceService {
                   return pw.TableRow(
                     decoration: isEven ? pw.BoxDecoration(color: PdfColor.fromHex('#F8FAFC')) : null,
                     children: [
-                      _td('$idx', align: pw.TextAlign.center),
+                      _td(Fmt.money(it['line_total'], symbol: ''), align: pw.TextAlign.center, bold: true),
+                      if (hasAnyItemDiscount)
+                        _td(
+                          discTotal > 0 ? '-${Fmt.money(discTotal, symbol: '')}' : '-',
+                          align: pw.TextAlign.center,
+                          color: discTotal > 0 ? PdfColor.fromHex('#B91C1C') : null,
+                        ),
+                      _td(Fmt.money(it['unit_price'], symbol: ''), align: pw.TextAlign.center),
+                      _td(Fmt.qty(it['qty']), align: pw.TextAlign.center),
                       pw.Padding(
                         padding: const pw.EdgeInsets.symmetric(horizontal: 6, vertical: 6),
                         child: pw.Column(
-                          crossAxisAlignment: pw.CrossAxisAlignment.start,
+                          crossAxisAlignment: pw.CrossAxisAlignment.end,
                           children: [
                             pw.Text(
                               (it['name'] ?? '').toString(),
+                              textAlign: pw.TextAlign.right,
                               style: pw.TextStyle(fontSize: 9.5, fontWeight: pw.FontWeight.bold, color: PdfColor.fromHex('#0F172A')),
                             ),
                             if (note.isNotEmpty)
@@ -525,21 +536,14 @@ class PdfInvoiceService {
                                 padding: const pw.EdgeInsets.only(top: 2),
                                 child: pw.Text(
                                   'ملاحظة: $note',
+                                  textAlign: pw.TextAlign.right,
                                   style: pw.TextStyle(fontSize: 8.2, color: PdfColor.fromHex('#475569')),
                                 ),
                               ),
                           ],
                         ),
                       ),
-                      _td(Fmt.qty(it['qty']), align: pw.TextAlign.center),
-                      _td(Fmt.money(it['unit_price'], symbol: ''), align: pw.TextAlign.center),
-                      if (hasAnyItemDiscount)
-                        _td(
-                          discTotal > 0 ? '-${Fmt.money(discTotal, symbol: '')}' : '-',
-                          align: pw.TextAlign.center,
-                          color: discTotal > 0 ? PdfColor.fromHex('#B91C1C') : null,
-                        ),
-                      _td(Fmt.money(it['line_total'], symbol: ''), align: pw.TextAlign.center, bold: true),
+                      _td('$idx', align: pw.TextAlign.center),
                     ],
                   );
                 }),
@@ -754,34 +758,34 @@ class PdfInvoiceService {
           pw.Table(
             border: pw.TableBorder.all(color: PdfColor.fromHex('#CBD5E1'), width: 0.6),
             columnWidths: const {
-              0: pw.FixedColumnWidth(68),
-              1: pw.FixedColumnWidth(70),
-              2: pw.FlexColumnWidth(2.6),
-              3: pw.FixedColumnWidth(68),
-              4: pw.FixedColumnWidth(68),
-              5: pw.FixedColumnWidth(72),
+              0: pw.FixedColumnWidth(72),
+              1: pw.FixedColumnWidth(68),
+              2: pw.FixedColumnWidth(68),
+              3: pw.FlexColumnWidth(2.6),
+              4: pw.FixedColumnWidth(70),
+              5: pw.FixedColumnWidth(68),
             },
             children: [
               pw.TableRow(
                 decoration: pw.BoxDecoration(color: PdfColor.fromHex('#1E293B')),
                 children: [
-                  _th('التاريخ'),
-                  _th('النوع'),
-                  _th('البيان'),
-                  _th('له (دائن)'),
-                  _th('عليه (مدين)'),
                   _th('الرصيد'),
+                  _th('عليه (مدين)'),
+                  _th('له (دائن)'),
+                  _th('البيان'),
+                  _th('النوع'),
+                  _th('التاريخ'),
                 ],
               ),
               if (rows.isEmpty)
                 pw.TableRow(
                   children: [
-                    _td('-'),
-                    _td('-'),
-                    _td('لا توجد حركات مسجلة لهذا المورد'),
-                    _td('-'),
-                    _td('-'),
-                    _td(Fmt.money(closingBal, symbol: '')),
+                    _td(Fmt.money(closingBal, symbol: ''), align: pw.TextAlign.center),
+                    _td('-', align: pw.TextAlign.center),
+                    _td('-', align: pw.TextAlign.center),
+                    _td('لا توجد حركات مسجلة لهذا المورد', align: pw.TextAlign.right),
+                    _td('-', align: pw.TextAlign.center),
+                    _td('-', align: pw.TextAlign.center),
                   ],
                 )
               else
@@ -799,12 +803,12 @@ class PdfInvoiceService {
                   return pw.TableRow(
                     decoration: idx % 2 == 1 ? pw.BoxDecoration(color: PdfColor.fromHex('#F8FAFC')) : null,
                     children: [
-                      _td(dt, align: pw.TextAlign.center),
-                      _td(translateTerm(rawType), align: pw.TextAlign.center),
-                      _td(desc),
-                      _td(creditAmt > 0 ? Fmt.money(creditAmt, symbol: '') : '-', align: pw.TextAlign.center),
-                      _td(debitAmt > 0 ? Fmt.money(debitAmt, symbol: '') : '-', align: pw.TextAlign.center),
                       _td(Fmt.money(balAfter, symbol: ''), align: pw.TextAlign.center, bold: true),
+                      _td(debitAmt > 0 ? Fmt.money(debitAmt, symbol: '') : '-', align: pw.TextAlign.center),
+                      _td(creditAmt > 0 ? Fmt.money(creditAmt, symbol: '') : '-', align: pw.TextAlign.center),
+                      _td(desc, align: pw.TextAlign.right),
+                      _td(translateTerm(rawType), align: pw.TextAlign.center),
+                      _td(dt, align: pw.TextAlign.center),
                     ],
                   );
                 }),
@@ -990,5 +994,42 @@ class PdfInvoiceService {
 
   static Future<void> sharePdf(Uint8List bytes, String fileName) async {
     await Printing.sharePdf(bytes: bytes, filename: fileName);
+  }
+
+  /// Rasterizes the PDF invoice to crisp PNG image(s) at 220 DPI, saves a copy
+  /// to Downloads/Lamasat_Invoices when permitted, and opens the Android share/save sheet.
+  static Future<String?> saveAndShareAsImage(Uint8List pdfBytes, String baseName) async {
+    final safeBase = baseName.replaceAll(RegExp(r'[^a-zA-Z0-9_\-]'), '_');
+    final List<XFile> files = [];
+    String? savedPath;
+    int pageNum = 0;
+
+    await for (final page in Printing.raster(pdfBytes, dpi: 220)) {
+      pageNum++;
+      final pngBytes = await page.toPng();
+      final fname = pageNum == 1 ? '$safeBase.png' : '${safeBase}_p$pageNum.png';
+
+      try {
+        final dlDir = Directory('/storage/emulated/0/Download/Lamasat_Invoices');
+        if (!await dlDir.exists()) {
+          await dlDir.create(recursive: true);
+        }
+        final outFile = File('${dlDir.path}/$fname');
+        await outFile.writeAsBytes(pngBytes, flush: true);
+        savedPath ??= outFile.path;
+        files.add(XFile(outFile.path, mimeType: 'image/png', name: fname));
+        continue;
+      } catch (_) {}
+
+      final tmpFile = File('${Directory.systemTemp.path}/$fname');
+      await tmpFile.writeAsBytes(pngBytes, flush: true);
+      savedPath ??= tmpFile.path;
+      files.add(XFile(tmpFile.path, mimeType: 'image/png', name: fname));
+    }
+
+    if (files.isNotEmpty) {
+      await Share.shareXFiles(files, text: 'فاتورة - $safeBase');
+    }
+    return savedPath;
   }
 }

@@ -112,6 +112,16 @@ jobs:
               g = re.sub(r"minSdk\s*=\s*(?:flutter\.minSdkVersion|\d+)", "minSdk = 23", g)
               kts.write_text(g, encoding="utf-8")
 
+          # 4b. Ensure ProGuard keep rules for CameraX / ML Kit (mobile_scanner)
+          pg = Path("android/app/proguard-rules.pro")
+          pg_rules = """-keep class com.google.mlkit.** { *; }
+-keep class androidx.camera.** { *; }
+-dontwarn com.google.mlkit.**
+-dontwarn androidx.camera.**
+"""
+          if not pg.exists() or "com.google.mlkit" not in pg.read_text(encoding="utf-8", errors="ignore"):
+              pg.write_text(pg_rules, encoding="utf-8")
+
           # 5. Replace Android launcher icons with brand logo & remove default adaptive XML override
           res_root = Path("android/app/src/main/res")
           anydpi = res_root / "mipmap-anydpi-v26"

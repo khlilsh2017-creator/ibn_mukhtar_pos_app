@@ -101,14 +101,16 @@ class _BarcodeScannerSheetState extends State<BarcodeScannerSheet> {
                 IconButton(
                   tooltip: 'تبديل الكاميرا',
                   icon: const Icon(Icons.cameraswitch, color: Colors.white),
-                  onPressed: () => _controller.switchCamera(),
+                  onPressed: () async { try { await _controller.switchCamera(); } catch (_) {} },
                 ),
                 IconButton(
                   tooltip: 'الفلاش',
                   icon: Icon(_torchOn ? Icons.flash_on : Icons.flash_off, color: Colors.amber),
                   onPressed: () async {
-                    await _controller.toggleTorch();
-                    setState(() => _torchOn = !_torchOn);
+                    try {
+                      await _controller.toggleTorch();
+                      if (mounted) setState(() => _torchOn = !_torchOn);
+                    } catch (_) {}
                   },
                 ),
                 IconButton(
@@ -125,7 +127,7 @@ class _BarcodeScannerSheetState extends State<BarcodeScannerSheet> {
                 MobileScanner(
                   controller: _controller,
                   onDetect: _onDetect,
-                  errorBuilder: (context, error, child) {
+                  errorBuilder: (context, error) {
                     return Center(
                       child: Padding(
                         padding: const EdgeInsets.all(24),
@@ -141,7 +143,7 @@ class _BarcodeScannerSheetState extends State<BarcodeScannerSheet> {
                             ),
                             const SizedBox(height: 14),
                             ElevatedButton.icon(
-                              onPressed: () => _controller.start(),
+                              onPressed: () async { try { await _controller.start(); } catch (_) {} },
                               icon: const Icon(Icons.refresh),
                               label: const Text('إعادة المحاولة'),
                             ),

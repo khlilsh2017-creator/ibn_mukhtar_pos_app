@@ -1,8 +1,10 @@
+import 'dart:typed_data';
 import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:image_picker/image_picker.dart';
 import '../core/api_client.dart';
 import '../core/app_theme.dart';
 import '../core/formatters.dart';
@@ -137,6 +139,8 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
   static const _kPrefShowProfit = 'ord_pref_show_profit';
   static const _kPrefConfirmRemove = 'ord_pref_confirm_remove';
   static const _kPrefAutoDraft = 'ord_pref_auto_draft';
+  static const _kPrefRememberDriver = 'ord_pref_remember_driver';
+  static const _kLastDriverId = 'ord_last_driver_id';
 
   static const _baseGovernorates = [
     'صنعاء',
@@ -162,8 +166,8 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
   ];
 
   final _searchCtrl = TextEditingController();
-  final _deliveryFeeCtrl = TextEditingController(text: '0');
-  final _discountCtrl = TextEditingController(text: '0');
+  final _deliveryFeeCtrl = TextEditingController();
+  final _discountCtrl = TextEditingController();
   final _prepaidWalletCtrl = TextEditingController(text: '0');
   final _remainingCashCtrl = TextEditingController(text: '0');
   final _notesCtrl = TextEditingController();
@@ -193,6 +197,8 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
   bool _prefShowProfit = true;
   bool _prefConfirmRemove = false;
   bool _prefAutoDraft = true;
+  bool _prefRememberDriver = true;
+  int? _lastDriverId;
 
   List<String> _customGovernorates = [];
   List<Map<String, dynamic>> _drafts = [];
@@ -202,6 +208,7 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
   List<Map<String, dynamic>> _currencies = [];
   List<Map<String, dynamic>> _categories = [];
   final List<_OrderLine> _items = [];
+  final List<String> _orderImages = [];
 
   Timer? _autoDraftTimer;
   bool _syncingMixed = false;
@@ -250,6 +257,8 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
       _prefShowProfit = prefs.getBool(_kPrefShowProfit) ?? true;
       _prefConfirmRemove = prefs.getBool(_kPrefConfirmRemove) ?? false;
       _prefAutoDraft = prefs.getBool(_kPrefAutoDraft) ?? true;
+      _prefRememberDriver = prefs.getBool(_kPrefRememberDriver) ?? true;
+      _lastDriverId = prefs.getInt(_kLastDriverId);
       _customGovernorates = prefs.getStringList(_kCustomGovsKey) ?? [];
       _drafts = parsedDrafts;
     });
@@ -258,6 +267,261 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
   Future<void> _savePref(String key, bool val) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(key, val);
+  }
+
+  Future<void> _saveLastDriver(int? driverId) async {
+    _lastDriverId = driverId;
+    final prefs = await SharedPreferences.getInstance();
+    if (driverId != null && driverId > 0) {
+      await prefs.setInt(_kLastDriverId, driverId);
+    } else {
+      await prefs.remove(_kLastDriverId);
+    }
+  }
+
+  int? _resolvedDefaultDriverId([List<Map<String, dynamic>>? list]) {
+    if (!_prefRememberDriver || _lastDriverId == null) return null;
+    final src = list ?? _drivers;
+    if (src.any((d) => Fmt.toInt(d['id']) == _lastDriverId)) {
+      return _lastDriverId;
+    }
+    return null;
+  }
+
+  Future<String?> _pickProductImageDataUri(ImageSource source) async {
+    try {
+      final picker = ImagePicker();
+      final picked = await picker.pickImage(
+        source: source,
+        maxWidth: 1000,
+        maxHeight: 1000,
+        imageQuality: 78,
+      );
+      if (picked == null) return null;
+      final bytes = await picked.readAsBytes();
+      if (bytes.isEmpty) return null;
+      return 'data:image/jpeg;base64,${base64Encode(bytes)}';
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('تعذر اختيار الصورة: $e'), backgroundColor: AppTheme.danger),
+        );
+      }
+      return null;
+    }
+  }
+
+  Uint8List? _decodeDataUriBytes(String raw) {
+    final comma = raw.indexOf(',');
+    if (comma < 0 || comma >= raw.length - 1) return null;
+    try {
+      return base64Decode(raw.substring(comma + 1).trim());
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Widget _buildProductImageWidget(String? rawUrl, {double size = 42}) {
+    final s = (rawUrl ?? '').trim();
+    if (s.isEmpty) {
+      return Container(
+        width: size,
+        height: size,
+        decoration: BoxDecoration(
+          color: AppTheme.primary.withOpacity(0.08),
+          borderRadius: BorderRadius.circular(8),
+        ),
+        child: Icon(Icons.add_a_photo_outlined, size: size * 0.48, color: AppTheme.primary),
+      );
+    }
+    if (s.startsWith('data:image')) {
+      final bytes = _decodeDataUriBytes(s);
+      if (bytes != null) {
+        return ClipRRect(
+          borderRadius: BorderRadius.circular(8),
+          child: Image.memory(bytes, width: size, height: size, fit: BoxFit.cover),
+        );
+      }
+    }
+    final resolved = (s.startsWith('http://') || s.startsWith('https://'))
+        ? s
+        : '${ApiClient.instance.activeBaseUrl}${s.startsWith('/') ? s : '/$s'}';
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(8),
+      child: Image.network(
+        resolved,
+        width: size,
+        height: size,
+        fit: BoxFit.cover,
+        errorBuilder: (_, __, ___) => Container(
+          width: size,
+          height: size,
+          color: AppTheme.primary.withOpacity(0.08),
+          child: Icon(Icons.image_outlined, size: size * 0.48, color: AppTheme.primary),
+        ),
+      ),
+    );
+  }
+
+  List<String> _parseOrderImagesList(dynamic raw) {
+    if (raw == null) return [];
+    if (raw is List) {
+      return raw.map((e) => e.toString().trim()).where((s) => s.isNotEmpty).toList();
+    }
+    if (raw is String && raw.trim().isNotEmpty) {
+      try {
+        final decoded = jsonDecode(raw);
+        if (decoded is List) {
+          return decoded.map((e) => e.toString().trim()).where((s) => s.isNotEmpty).toList();
+        }
+      } catch (_) {}
+    }
+    return [];
+  }
+
+  Future<void> _pickOrderImages(ImageSource source) async {
+    try {
+      final picker = ImagePicker();
+      if (source == ImageSource.gallery) {
+        final pickedList = await picker.pickMultiImage(
+          maxWidth: 1000,
+          maxHeight: 1000,
+          imageQuality: 75,
+        );
+        if (pickedList.isEmpty) return;
+        final added = <String>[];
+        for (final xf in pickedList) {
+          if (_orderImages.length + added.length >= 10) break;
+          final bytes = await xf.readAsBytes();
+          if (bytes.isNotEmpty) {
+            added.add('data:image/jpeg;base64,${base64Encode(bytes)}');
+          }
+        }
+        if (added.isNotEmpty && mounted) {
+          setState(() => _orderImages.addAll(added));
+          _scheduleAutoDraft();
+        }
+      } else {
+        final picked = await picker.pickImage(
+          source: ImageSource.camera,
+          maxWidth: 1000,
+          maxHeight: 1000,
+          imageQuality: 75,
+        );
+        if (picked == null) return;
+        final bytes = await picked.readAsBytes();
+        if (bytes.isNotEmpty && mounted) {
+          if (_orderImages.length >= 10) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(content: Text('الحد الأقصى 10 صور لكل طلب'), backgroundColor: AppTheme.warning),
+            );
+            return;
+          }
+          setState(() => _orderImages.add('data:image/jpeg;base64,${base64Encode(bytes)}'));
+          _scheduleAutoDraft();
+        }
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('تعذر إضافة الصورة: $e'), backgroundColor: AppTheme.danger),
+        );
+      }
+    }
+  }
+
+  void _openImagePreviewDialog(String rawImg) {
+    final s = rawImg.trim();
+    if (s.isEmpty) return;
+    Widget imgWidget;
+    if (s.startsWith('data:image')) {
+      final bytes = _decodeDataUriBytes(s);
+      imgWidget = bytes != null
+          ? Image.memory(bytes, fit: BoxFit.contain)
+          : const Icon(Icons.broken_image, color: Colors.white, size: 64);
+    } else {
+      final url = (s.startsWith('http://') || s.startsWith('https://'))
+          ? s
+          : '${ApiClient.instance.activeBaseUrl}${s.startsWith('/') ? s : '/$s'}';
+      imgWidget = Image.network(url, fit: BoxFit.contain);
+    }
+    showDialog(
+      context: context,
+      builder: (ctx) => Dialog(
+        backgroundColor: Colors.black,
+        insetPadding: const EdgeInsets.all(14),
+        child: Stack(
+          children: [
+            InteractiveViewer(
+              child: Center(child: imgWidget),
+            ),
+            Positioned(
+              top: 8,
+              left: 8,
+              child: CircleAvatar(
+                backgroundColor: Colors.black54,
+                child: IconButton(
+                  icon: const Icon(Icons.close, color: Colors.white),
+                  onPressed: () => Navigator.pop(ctx),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _updateExistingProductImage(Map<String, dynamic> prod) async {
+    final prodId = Fmt.toInt(prod['id']);
+    if (prodId <= 0) return;
+    final src = await showModalBottomSheet<ImageSource>(
+      context: context,
+      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(18))),
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.camera_alt_outlined, color: AppTheme.primary),
+              title: const Text('التقاط صورة بالكاميرا'),
+              onTap: () => Navigator.pop(ctx, ImageSource.camera),
+            ),
+            ListTile(
+              leading: const Icon(Icons.photo_library_outlined, color: AppTheme.success),
+              title: const Text('اختيار صورة من المعرض'),
+              onTap: () => Navigator.pop(ctx, ImageSource.gallery),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (src == null) return;
+    final dataUri = await _pickProductImageDataUri(src);
+    if (dataUri == null) return;
+    try {
+      await ApiClient.instance.put('/products/$prodId', {
+        'image_url': dataUri,
+        'image': dataUri,
+      });
+      if (!mounted) return;
+      setState(() {
+        prod['image_url'] = dataUri;
+        prod['image'] = dataUri;
+      });
+      unawaited(ApiClient.instance.saveCache(
+        _prefShowArchived ? 'products_catalog_all' : 'products_catalog',
+        _products,
+      ));
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('تم تحديث صورة "${prod['name']}" بنجاح'), backgroundColor: AppTheme.success),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('فشل رفع الصورة: $e'), backgroundColor: AppTheme.danger),
+      );
+    }
   }
 
   Future<void> _loadData({bool forceSettings = false}) async {
@@ -284,7 +548,12 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
         }
         if (cDrv.isNotEmpty || cWal.isNotEmpty || cCur.isNotEmpty || cCat.isNotEmpty) {
           setState(() {
-            if (cDrv.isNotEmpty) _drivers = cDrv;
+            if (cDrv.isNotEmpty) {
+              _drivers = cDrv;
+              if (_driverId == null && _editingOrderId == null && _editingOfflineLocalId == null && widget.initialEditOrderId == null) {
+                _driverId = _resolvedDefaultDriverId(cDrv);
+              }
+            }
             if (cWal.isNotEmpty) _wallets = cWal;
             if (cCur.isNotEmpty) _currencies = cCur;
             if (cCat.isNotEmpty) _categories = cCat;
@@ -325,6 +594,9 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
         }
         setState(() {
           _drivers = drvs;
+          if (_driverId == null && _editingOrderId == null && _editingOfflineLocalId == null && widget.initialEditOrderId == null) {
+            _driverId = _resolvedDefaultDriverId(drvs);
+          }
           _wallets = walls;
           _currencies = currs;
           _categories = cats;
@@ -417,6 +689,7 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
     String? driverNotes,
     int? currencyId,
     bool share = false,
+    bool asImage = false,
   }) async {
     final cInfo = _currencyInfoById(currencyId ?? _currencyId);
     final rate = cInfo['rate'] as double;
@@ -464,14 +737,16 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
       isOnlineOrder: true,
     );
     final safeFile = 'order_${refNumber.replaceAll(RegExp(r'[^a-zA-Z0-9_]'), '')}';
-    if (share) {
+    if (asImage) {
+      await PdfInvoiceService.saveAndShareAsImage(bytes, safeFile);
+    } else if (share) {
       await PdfInvoiceService.sharePdf(bytes, '$safeFile.pdf');
     } else {
       await PdfInvoiceService.printPdf(bytes, safeFile);
     }
   }
 
-  Future<void> _printDraft(Map<String, dynamic> d, {bool share = false}) async {
+  Future<void> _printDraft(Map<String, dynamic> d, {bool share = false, bool asImage = false}) async {
     final cust = d['customer'] is Map ? Map<String, dynamic>.from(d['customer']) : null;
     final currId = d['currency_id'] != null ? Fmt.toInt(d['currency_id']) : _currencyId;
     final cInfo = _currencyInfoById(currId);
@@ -551,6 +826,7 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
       driverNotes: (d['driver_notes'] ?? '').toString(),
       currencyId: currId,
       share: share,
+      asImage: asImage,
     );
   }
 
@@ -798,6 +1074,7 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
       'currency_id': _currencyId,
       'notes': _notesCtrl.text,
       'driver_notes': _driverNotesCtrl.text,
+      'order_images': List<String>.from(_orderImages),
       'total': _grandTotalBase,
     };
 
@@ -855,9 +1132,9 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
           if (it is Map) _items.add(_OrderLine.fromJson(Map<String, dynamic>.from(it)));
         }
       }
-      _discountCtrl.text = (d['discount'] ?? '0').toString();
+      _discountCtrl.text = Fmt.toDouble(d['discount']) > 0 ? (d['discount'] ?? '').toString() : '';
       _orderDiscountType = (d['discount_type'] ?? 'fixed').toString();
-      _deliveryFeeCtrl.text = (d['delivery_fee'] ?? '0').toString();
+      _deliveryFeeCtrl.text = Fmt.toDouble(d['delivery_fee']) > 0 ? (d['delivery_fee'] ?? '').toString() : '';
       _deliveryFeePayment = (d['delivery_fee_payment'] ?? 'مع الطلب').toString();
       _paymentMethod = (d['payment_method'] ?? 'عند الاستلام').toString();
       _walletId = d['wallet_id'] != null ? Fmt.toInt(d['wallet_id']) : _walletId;
@@ -865,6 +1142,9 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
       _currencyId = d['currency_id'] != null ? Fmt.toInt(d['currency_id']) : _currencyId;
       _notesCtrl.text = (d['notes'] ?? '').toString();
       _driverNotesCtrl.text = (d['driver_notes'] ?? '').toString();
+      _orderImages
+        ..clear()
+        ..addAll(_parseOrderImagesList(d['order_images']));
     });
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(content: Text('تم استرجاع المسودة'), backgroundColor: AppTheme.primary),
@@ -1270,6 +1550,7 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
     final costCtrl = TextEditingController();
     final barcodeCtrl = TextEditingController();
     int? catId;
+    String? pickedImageDataUri;
     bool saving = false;
 
     await showModalBottomSheet(
@@ -1332,6 +1613,64 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                     onChanged: (v) => setSheetState(() => catId = v),
                   ),
                 ],
+                const SizedBox(height: 10),
+                Container(
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: AppTheme.primary.withOpacity(0.05),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: AppTheme.primary.withOpacity(0.2)),
+                  ),
+                  child: Row(
+                    children: [
+                      _buildProductImageWidget(pickedImageDataUri, size: 54),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Text('صورة المنتج (اختياري)', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 13)),
+                            const SizedBox(height: 6),
+                            Wrap(
+                              spacing: 6,
+                              runSpacing: 6,
+                              children: [
+                                OutlinedButton.icon(
+                                  style: OutlinedButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6), visualDensity: VisualDensity.compact),
+                                  icon: const Icon(Icons.camera_alt_outlined, size: 16),
+                                  label: const Text('كاميرا', style: TextStyle(fontSize: 12)),
+                                  onPressed: saving
+                                      ? null
+                                      : () async {
+                                          final uri = await _pickProductImageDataUri(ImageSource.camera);
+                                          if (uri != null) setSheetState(() => pickedImageDataUri = uri);
+                                        },
+                                ),
+                                OutlinedButton.icon(
+                                  style: OutlinedButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6), visualDensity: VisualDensity.compact),
+                                  icon: const Icon(Icons.photo_library_outlined, size: 16),
+                                  label: const Text('المعرض', style: TextStyle(fontSize: 12)),
+                                  onPressed: saving
+                                      ? null
+                                      : () async {
+                                          final uri = await _pickProductImageDataUri(ImageSource.gallery);
+                                          if (uri != null) setSheetState(() => pickedImageDataUri = uri);
+                                        },
+                                ),
+                                if (pickedImageDataUri != null)
+                                  IconButton(
+                                    tooltip: 'إزالة الصورة',
+                                    icon: const Icon(Icons.delete_outline, color: AppTheme.danger, size: 20),
+                                    onPressed: saving ? null : () => setSheetState(() => pickedImageDataUri = null),
+                                  ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
                 const SizedBox(height: 14),
                 SizedBox(
                   width: double.infinity,
@@ -1365,6 +1704,8 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                                 'cost': cost,
                                 'barcode': bc,
                                 if (catId != null) 'category_id': catId,
+                                if (pickedImageDataUri != null) 'image_url': pickedImageDataUri,
+                                if (pickedImageDataUri != null) 'image': pickedImageDataUri,
                               });
                               final newId = Fmt.toInt((res is Map ? res['id'] : null) ?? 0);
                               final newProd = <String, dynamic>{
@@ -1375,6 +1716,8 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                                 'cost': cost,
                                 'barcode': bc,
                                 'quantity': 0,
+                                if (pickedImageDataUri != null) 'image_url': pickedImageDataUri,
+                                if (pickedImageDataUri != null) 'image': pickedImageDataUri,
                               };
                               if (!mounted) return;
                               setState(() => _products.insert(0, newProd));
@@ -1599,6 +1942,11 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                                       tooltip: 'طباعة المسودة',
                                       icon: const Icon(Icons.print, color: AppTheme.primary),
                                       onPressed: () => _printDraft(d),
+                                    ),
+                                    IconButton(
+                                      tooltip: 'حفظ كصورة',
+                                      icon: const Icon(Icons.image_outlined, color: AppTheme.success),
+                                      onPressed: () => _printDraft(d, asImage: true),
                                     ),
                                     ElevatedButton(
                                       style: ElevatedButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 10)),
@@ -1982,7 +2330,7 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
           ));
         }
         final delFeeBase = Fmt.toDouble(ord['delivery_fee']);
-        _deliveryFeeCtrl.text = Fmt.qty(delFeeBase / rate);
+        _deliveryFeeCtrl.text = delFeeBase > 0 ? Fmt.qty(delFeeBase / rate) : '';
         _deliveryFeePayment = (ord['delivery_fee_payment'] ?? 'مع الطلب').toString();
 
         _orderDiscountType = (ord['discount_type'] ?? 'fixed').toString();
@@ -2009,6 +2357,9 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
         _driverId = drvRaw != null ? Fmt.toInt(drvRaw) : null;
         _notesCtrl.text = split['order'] ?? '';
         _driverNotesCtrl.text = split['driver'] ?? '';
+        _orderImages
+          ..clear()
+          ..addAll(_parseOrderImagesList(ord['order_images']));
       });
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -2154,6 +2505,26 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                         setSheetState(() {});
                       },
                     ),
+                    const Divider(height: 1),
+                    SwitchListTile(
+                      title: const Text('تذكر آخر مندوب تلقائياً'),
+                      subtitle: const Text('يبقي المندوب الأخير محدداً عند فتح التطبيق أو إنشاء طلب جديد', style: TextStyle(fontSize: 11.5)),
+                      value: _prefRememberDriver,
+                      onChanged: (v) async {
+                        await _savePref(_kPrefRememberDriver, v);
+                        setState(() => _prefRememberDriver = v);
+                        if (v) {
+                          if (_driverId != null) {
+                            await _saveLastDriver(_driverId);
+                          } else {
+                            setState(() => _driverId = _resolvedDefaultDriverId());
+                          }
+                        } else {
+                          await _saveLastDriver(null);
+                        }
+                        setSheetState(() {});
+                      },
+                    ),
                   ],
                 ),
               ),
@@ -2211,8 +2582,8 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
       _editingOrderStatus = null;
       _editingOfflineLocalId = null;
       _currentDraftId = null;
-      _deliveryFeeCtrl.text = '0';
-      _discountCtrl.text = '0';
+      _deliveryFeeCtrl.text = '';
+      _discountCtrl.text = '';
       _prepaidWalletCtrl.text = '0';
       _remainingCashCtrl.text = '0';
       _notesCtrl.clear();
@@ -2221,8 +2592,9 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
       _paymentMethod = 'عند الاستلام';
       _deliveryFeePayment = 'مع الطلب';
       _orderDiscountType = 'fixed';
-      _driverId = null;
+      _driverId = _resolvedDefaultDriverId();
       _items.clear();
+      _orderImages.clear();
     });
     if (showToast && mounted) {
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('تم تجهيز طلب جديد')));
@@ -2364,6 +2736,7 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
         if (_driverId != null) 'driver_id': _driverId,
         if (_editingOrderId == null) 'client_request_id': clientReqId,
         'items': itemsPayload,
+        if (_orderImages.isNotEmpty) 'order_images': List<String>.from(_orderImages),
       };
 
       final isEdit = _editingOrderId != null;
@@ -2430,6 +2803,11 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                   icon: const Icon(Icons.share),
                   label: const Text('PDF'),
                   onPressed: () => _printOfflineOrder(queued, share: true),
+                ),
+                OutlinedButton.icon(
+                  icon: const Icon(Icons.image_outlined),
+                  label: const Text('صورة'),
+                  onPressed: () => _printOfflineOrder(queued, asImage: true),
                 ),
                 OutlinedButton(
                   onPressed: () {
@@ -2551,6 +2929,33 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                 share: true,
               ),
             ),
+            OutlinedButton.icon(
+              icon: const Icon(Icons.image_outlined),
+              label: const Text('صورة'),
+              onPressed: () => _printOrderPdfConverted(
+                title: 'فاتورة طلب إنترنت',
+                refNumber: orderNum.isNotEmpty ? '#$orderNum' : 'جديد',
+                date: Fmt.todayIso(),
+                customerName: cust.name,
+                customerPhone: allPhones.join(' - '),
+                customerAddress: snapAddr,
+                paymentMethod: snapPay,
+                deliveryType: snapDelType,
+                deliveryFeePayment: snapDelFeePayment,
+                driverName: snapDriverName,
+                status: _editingOrderStatus ?? 'جديد',
+                rawItemsBase: snapItems,
+                grossSubtotalBase: snapGross,
+                orderDiscountBase: snapOrderDisc,
+                deliveryFeeBase: snapDelivery,
+                totalBase: snapTotal,
+                paidBase: snapPaid > 0 ? snapPaid : null,
+                notes: snapOrderNote,
+                driverNotes: snapDriverNote,
+                currencyId: snapCurrId,
+                asImage: true,
+              ),
+            ),
             ElevatedButton(
               onPressed: () {
                 Navigator.pop(dCtx);
@@ -2580,7 +2985,7 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
     }
   }
 
-  Future<void> _printOfflineOrder(OfflineOrderItem item, {bool share = false}) async {
+  Future<void> _printOfflineOrder(OfflineOrderItem item, {bool share = false, bool asImage = false}) async {
     final cust = item.customer;
     final phones = <String>[];
     final mp = (cust['mainPhone'] ?? '').toString().trim();
@@ -2634,6 +3039,7 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
       driverNotes: item.driverNotes,
       currencyId: item.currencyId,
       share: share,
+      asImage: asImage,
     );
   }
 
@@ -2657,6 +3063,9 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
       _driverId = item.driverId;
       _notesCtrl.text = item.notes;
       _driverNotesCtrl.text = item.driverNotes;
+      _orderImages
+        ..clear()
+        ..addAll(_parseOrderImagesList(item.payload['order_images']));
     });
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(content: Text('تم تحميل الطلب المحلي للتعديل'), backgroundColor: AppTheme.warning),
@@ -3085,6 +3494,18 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                                           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
                                           child: Row(
                                             children: [
+                                              InkWell(
+                                                borderRadius: BorderRadius.circular(8),
+                                                onTap: () => _updateExistingProductImage(p),
+                                                child: Tooltip(
+                                                  message: 'إضافة / تغيير صورة المنتج',
+                                                  child: _buildProductImageWidget(
+                                                    (p['image_url'] ?? p['image'] ?? '').toString(),
+                                                    size: 42,
+                                                  ),
+                                                ),
+                                              ),
+                                              const SizedBox(width: 10),
                                               Expanded(
                                                 child: Column(
                                                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -3450,7 +3871,12 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                                               child: Text((d['name'] ?? '').toString(), overflow: TextOverflow.ellipsis),
                                             )),
                                       ],
-                                      onChanged: (v) => setState(() => _driverId = v),
+                                      onChanged: (v) {
+                                        setState(() => _driverId = v);
+                                        if (_prefRememberDriver) {
+                                          unawaited(_saveLastDriver(v));
+                                        }
+                                      },
                                     ),
                                   ),
                                 ],
@@ -3467,7 +3893,7 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                                         setState(() {});
                                         _recalcMixedFromWallet();
                                       },
-                                      decoration: InputDecoration(labelText: 'رسوم التوصيل ($_orderCurrCode)', isDense: true),
+                                      decoration: InputDecoration(labelText: 'رسوم التوصيل ($_orderCurrCode)', hintText: '0', isDense: true),
                                     ),
                                   ),
                                   const SizedBox(width: 8),
@@ -3505,6 +3931,7 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                                         },
                                         decoration: InputDecoration(
                                           labelText: _orderDiscountType == 'fixed' ? 'خصم إجمالي ثابت ($_orderCurrCode)' : 'خصم إجمالي نسبة (%)',
+                                          hintText: '0',
                                           isDense: true,
                                         ),
                                       ),
@@ -3612,6 +4039,103 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                                   labelText: 'ملاحظة للمندوب',
                                   isDense: true,
                                   prefixIcon: Icon(Icons.delivery_dining, size: 19, color: AppTheme.primary),
+                                ),
+                              ),
+                              const SizedBox(height: 10),
+                              // ---- Order Photos (Colors / Models / Notes) ----
+                              Container(
+                                width: double.infinity,
+                                padding: const EdgeInsets.all(10),
+                                decoration: BoxDecoration(
+                                  color: AppTheme.primary.withOpacity(0.05),
+                                  borderRadius: BorderRadius.circular(10),
+                                  border: Border.all(color: AppTheme.primary.withOpacity(0.22)),
+                                ),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Row(
+                                      children: [
+                                        const Icon(Icons.photo_camera_back_outlined, size: 18, color: AppTheme.primary),
+                                        const SizedBox(width: 6),
+                                        Expanded(
+                                          child: Text(
+                                            'صور الألوان والملاحظات (${_orderImages.length})',
+                                            style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 12.5),
+                                          ),
+                                        ),
+                                        OutlinedButton.icon(
+                                          style: OutlinedButton.styleFrom(
+                                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                                            visualDensity: VisualDensity.compact,
+                                          ),
+                                          icon: const Icon(Icons.camera_alt_outlined, size: 15),
+                                          label: const Text('كاميرا', style: TextStyle(fontSize: 11.5)),
+                                          onPressed: () => _pickOrderImages(ImageSource.camera),
+                                        ),
+                                        const SizedBox(width: 6),
+                                        OutlinedButton.icon(
+                                          style: OutlinedButton.styleFrom(
+                                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                                            visualDensity: VisualDensity.compact,
+                                          ),
+                                          icon: const Icon(Icons.photo_library_outlined, size: 15),
+                                          label: const Text('المعرض', style: TextStyle(fontSize: 11.5)),
+                                          onPressed: () => _pickOrderImages(ImageSource.gallery),
+                                        ),
+                                      ],
+                                    ),
+                                    if (_orderImages.isEmpty)
+                                      const Padding(
+                                        padding: EdgeInsets.only(top: 4),
+                                        child: Text(
+                                          'أرفق صور الألوان أو الموديلات المطلوبة لتظهر للمندوب وفي تفاصيل الطلب.',
+                                          style: TextStyle(fontSize: 11, color: Colors.grey),
+                                        ),
+                                      )
+                                    else ...[
+                                      const SizedBox(height: 8),
+                                      SizedBox(
+                                        height: 76,
+                                        child: ListView.separated(
+                                          scrollDirection: Axis.horizontal,
+                                          itemCount: _orderImages.length,
+                                          separatorBuilder: (_, __) => const SizedBox(width: 8),
+                                          itemBuilder: (_, idx) {
+                                            final img = _orderImages[idx];
+                                            return Stack(
+                                              clipBehavior: Clip.none,
+                                              children: [
+                                                InkWell(
+                                                  borderRadius: BorderRadius.circular(10),
+                                                  onTap: () => _openImagePreviewDialog(img),
+                                                  child: _buildProductImageWidget(img, size: 70),
+                                                ),
+                                                Positioned(
+                                                  top: -4,
+                                                  left: -4,
+                                                  child: InkWell(
+                                                    onTap: () {
+                                                      setState(() => _orderImages.removeAt(idx));
+                                                      _scheduleAutoDraft();
+                                                    },
+                                                    child: Container(
+                                                      padding: const EdgeInsets.all(2),
+                                                      decoration: const BoxDecoration(
+                                                        color: AppTheme.danger,
+                                                        shape: BoxShape.circle,
+                                                      ),
+                                                      child: const Icon(Icons.close, size: 14, color: Colors.white),
+                                                    ),
+                                                  ),
+                                                ),
+                                              ],
+                                            );
+                                          },
+                                        ),
+                                      ),
+                                    ],
+                                  ],
                                 ),
                               ),
                             ],

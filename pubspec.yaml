@@ -1,7 +1,7 @@
 name: ibn_mukhtar_pos_app
 description: تطبيق إدارة لمسات منزلية الأصلي للنظام المحاسبي ونقاط البيع عبر Cloudflare Tunnel مع إشعارات Firebase FCM الفورية.
 publish_to: 'none'
-version: 3.8.2+22
+version: 3.8.5+25
 
 environment:
   sdk: '>=3.3.0 <4.0.0'
@@ -14,7 +14,7 @@ dependencies:
   http: ^1.2.2
   shared_preferences: ^2.3.2
   flutter_secure_storage: ^9.2.2
-  mobile_scanner: ^5.2.3
+  mobile_scanner: ^7.0.1
   permission_handler: ^11.3.1
   flutter_local_notifications: ^18.0.1
   firebase_core: ^3.12.1
@@ -22,6 +22,8 @@ dependencies:
   url_launcher: ^6.3.1
   pdf: ^3.11.1
   printing: ^5.13.4
+  share_plus: ^10.1.4
+  image_picker: ^1.1.2
   intl: any
 
 dev_dependencies:

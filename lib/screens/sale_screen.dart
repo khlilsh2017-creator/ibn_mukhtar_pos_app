@@ -591,6 +591,25 @@ class _SaleScreenState extends State<SaleScreen> with SingleTickerProviderStateM
                 await PdfInvoiceService.sharePdf(bytes, 'invoice_$invNo.pdf');
               },
             ),
+            OutlinedButton.icon(
+              icon: const Icon(Icons.image_outlined),
+              label: const Text('صورة'),
+              onPressed: () async {
+                final bytes = await PdfInvoiceService.buildInvoicePdf(
+                  title: 'فاتورة مبيعات',
+                  invoiceNumber: invNo,
+                  dateStr: Fmt.todayIso(),
+                  customerName: savedCustName,
+                  paymentMethod: savedPm,
+                  items: savedItems,
+                  subTotal: savedSub,
+                  discount: savedDisc,
+                  grandTotal: savedGrand,
+                  notes: savedNote,
+                );
+                await PdfInvoiceService.saveAndShareAsImage(bytes, 'invoice_$invNo');
+              },
+            ),
             ElevatedButton(onPressed: () => Navigator.pop(context), child: const Text('متابعة')),
           ],
         ),
