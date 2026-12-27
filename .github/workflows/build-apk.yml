@@ -114,11 +114,12 @@ jobs:
 
           # 4b. Ensure ProGuard keep rules for CameraX / ML Kit (mobile_scanner)
           pg = Path("android/app/proguard-rules.pro")
-          pg_rules = """-keep class com.google.mlkit.** { *; }
--keep class androidx.camera.** { *; }
--dontwarn com.google.mlkit.**
--dontwarn androidx.camera.**
-"""
+          pg_rules = (
+              "-keep class com.google.mlkit.** { *; }\n"
+              "-keep class androidx.camera.** { *; }\n"
+              "-dontwarn com.google.mlkit.**\n"
+              "-dontwarn androidx.camera.**\n"
+          )
           if not pg.exists() or "com.google.mlkit" not in pg.read_text(encoding="utf-8", errors="ignore"):
               pg.write_text(pg_rules, encoding="utf-8")
 
