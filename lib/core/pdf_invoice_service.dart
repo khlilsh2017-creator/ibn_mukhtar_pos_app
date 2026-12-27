@@ -22,10 +22,13 @@ class PdfInvoiceService {
       _boldFont = pw.Font.ttf(boldData);
     }
     if (_logoImage == null) {
-      try {
-        final logoData = await rootBundle.load('assets/images/logo.png');
-        _logoImage = pw.MemoryImage(logoData.buffer.asUint8List());
-      } catch (_) {}
+      for (final assetPath in ['assets/images/logo.png', 'assets/icon.png']) {
+        try {
+          final logoData = await rootBundle.load(assetPath);
+          _logoImage = pw.MemoryImage(logoData.buffer.asUint8List());
+          break;
+        } catch (_) {}
+      }
     }
   }
 
@@ -48,7 +51,11 @@ class PdfInvoiceService {
         .replaceAll('«', '"')
         .replaceAll('»', '"')
         .replaceAll('|', ' - ')
-        .replaceAll(RegExp(r'[\u{1F000}-\u{1FFFF}\u{2600}-\u{27BF}]', unicode: true), '');
+        .replaceAll('،', ',')
+        .replaceAll('؛', ';')
+        .replaceAll('؟', '?')
+        .replaceAll(RegExp(r'[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFE00-\uFE0F\uFEFF\u00AD]'), '')
+        .replaceAll(RegExp(r'[\u{1F000}-\u{1FFFF}\u{2300}-\u{23FF}\u{2600}-\u{27BF}\u{2B00}-\u{2BFF}]', unicode: true), '');
     return s.replaceAll(RegExp(r'\s{2,}'), ' ').trim();
   }
 
@@ -323,7 +330,11 @@ class PdfInvoiceService {
     final resolvedIsOnline = isOnlineOrder || title.contains('إنترنت') || title.contains('طلب');
     await _ensureAssets();
     final doc = pw.Document();
-    final theme = pw.ThemeData.withFont(base: _regularFont!, bold: _boldFont!);
+    final theme = pw.ThemeData.withFont(
+      base: _regularFont!,
+      bold: _boldFont!,
+      fontFallback: [pw.Font.helvetica(), pw.Font.helveticaBold()],
+    );
 
     // Calculate item-level discounts and gross subtotal cleanly
     double sumItemDiscounts = 0;
@@ -650,7 +661,11 @@ class PdfInvoiceService {
   }) async {
     await _ensureAssets();
     final doc = pw.Document();
-    final theme = pw.ThemeData.withFont(base: _regularFont!, bold: _boldFont!);
+    final theme = pw.ThemeData.withFont(
+      base: _regularFont!,
+      bold: _boldFont!,
+      fontFallback: [pw.Font.helvetica(), pw.Font.helveticaBold()],
+    );
 
     final openingBal = summary != null ? Fmt.toDouble(summary['opening_balance'] ?? summary['previous_balance']) : 0.0;
     final totalDebit = summary != null ? Fmt.toDouble(summary['total_debit']) : 0.0;
@@ -817,7 +832,11 @@ class PdfInvoiceService {
     final resolvedFee = fee ?? transferFee;
     await _ensureAssets();
     final doc = pw.Document();
-    final theme = pw.ThemeData.withFont(base: _regularFont!, bold: _boldFont!);
+    final theme = pw.ThemeData.withFont(
+      base: _regularFont!,
+      bold: _boldFont!,
+      fontFallback: [pw.Font.helvetica(), pw.Font.helveticaBold()],
+    );
 
     doc.addPage(
       pw.Page(

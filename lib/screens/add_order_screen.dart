@@ -396,6 +396,16 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
     return s == '1' || s == 'true';
   }
 
+  double _productStock(Map<String, dynamic> p) {
+    if (_isTruthyFlag(p['is_bundle']) && p['available_bundle_qty'] != null) {
+      return Fmt.toDouble(p['available_bundle_qty']);
+    }
+    if (_isTruthyFlag(p['is_set']) && p['available_sets'] != null) {
+      return Fmt.toDouble(p['available_sets']);
+    }
+    return Fmt.toDouble(p['stock_quantity'] ?? p['quantity'] ?? p['stock'] ?? 0);
+  }
+
   static String _normAr(String s) => s
       .toLowerCase()
       .replaceAll(RegExp(r'[\u064B-\u065F\u0670]'), '')
@@ -411,7 +421,7 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
     final rawQ = q.toLowerCase();
     return _products.where((p) {
       if (!_prefShowArchived && _isTruthyFlag(p['is_archived'])) return false;
-      if (!_prefShowInventoried && _isTruthyFlag(p['inventory_verified'])) return false;
+      if (!_prefShowInventoried && _isTruthyFlag(p['inventory_verified'] ?? p['is_stock_checked'])) return false;
       final name = _normAr((p['name'] ?? '').toString());
       final barcode = (p['barcode'] ?? '').toString().toLowerCase();
       final code = (p['product_code'] ?? p['sku'] ?? '').toString().toLowerCase();
@@ -431,8 +441,8 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
             productId: id,
             name: (p['name'] ?? '').toString(),
             unitPrice: Fmt.toDouble(p['sell_price'] ?? p['price']),
-            cost: Fmt.toDouble(p['cost']),
-            isInventoried: _isTruthyFlag(p['inventory_verified']),
+            cost: Fmt.toDouble(p['cost_price'] ?? p['cost']),
+            isInventoried: _isTruthyFlag(p['inventory_verified'] ?? p['is_stock_checked']),
             isBarcodeVerified: _isTruthyFlag(p['barcode_verified']),
             isArchived: _isTruthyFlag(p['is_archived']),
           ),
@@ -2240,9 +2250,9 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                                     separatorBuilder: (_, __) => const Divider(height: 1),
                                     itemBuilder: (_, i) {
                                       final p = matches[i];
-                                      final stock = Fmt.toDouble(p['quantity']);
+                                      final stock = _productStock(p);
                                       final priceDisp = Fmt.toDouble(p['sell_price'] ?? p['price']) / rate;
-                                      final isInv = _isTruthyFlag(p['inventory_verified']);
+                                      final isInv = _isTruthyFlag(p['inventory_verified'] ?? p['is_stock_checked']);
                                       final isBar = _isTruthyFlag(p['barcode_verified']);
                                       final isArch = _isTruthyFlag(p['is_archived']);
                                       return InkWell(
