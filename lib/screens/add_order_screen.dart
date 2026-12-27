@@ -332,6 +332,179 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
     return (match.first['code'] ?? 'ر.ي').toString();
   }
 
+  Map<String, dynamic> _currencyInfoById(int? currId) {
+    if (currId != null) {
+      final match = _currencies.where((c) => Fmt.toInt(c['id']) == currId).toList();
+      if (match.isNotEmpty) {
+        final r = Fmt.toDouble(match.first['rate_to_base'], 1.0);
+        return {
+          'rate': r > 0 ? r : 1.0,
+          'code': (match.first['code'] ?? 'ر.ي').toString(),
+        };
+      }
+    }
+    return {'rate': 1.0, 'code': 'ر.ي'};
+  }
+
+  Future<void> _printOrderPdfConverted({
+    required String title,
+    required String refNumber,
+    required String date,
+    String? customerName,
+    String? customerPhone,
+    String? customerAddress,
+    String? paymentMethod,
+    String? deliveryType,
+    String? deliveryFeePayment,
+    String? driverName,
+    String? status,
+    required List<Map<String, dynamic>> rawItemsBase,
+    required double grossSubtotalBase,
+    required double orderDiscountBase,
+    required double deliveryFeeBase,
+    required double totalBase,
+    double? paidBase,
+    String? notes,
+    String? driverNotes,
+    int? currencyId,
+    bool share = false,
+  }) async {
+    final cInfo = _currencyInfoById(currencyId ?? _currencyId);
+    final rate = cInfo['rate'] as double;
+    final currCode = cInfo['code'] as String;
+
+    // Convert every product price, discount and line total into the selected currency
+    final convertedItems = rawItemsBase.map((it) {
+      final qty = Fmt.toDouble(it['quantity'], 1.0);
+      final unitBase = Fmt.toDouble(it['unit_price'] ?? it['price']);
+      final discBase = Fmt.toDouble(it['discount']);
+      final unitConv = unitBase / rate;
+      final discConv = discBase / rate;
+      final lineConv = (unitConv - discConv).clamp(0.0, double.infinity) * qty;
+      return {
+        ...it,
+        'unit_price': unitConv,
+        'price': unitConv,
+        'discount': discConv,
+        'line_total': lineConv,
+      };
+    }).toList();
+
+    final bytes = await PdfInvoiceService.buildInvoicePdf(
+      title: title,
+      refNumber: refNumber,
+      date: date,
+      customerName: customerName,
+      customerPhone: customerPhone,
+      customerAddress: customerAddress,
+      paymentMethod: paymentMethod,
+      deliveryType: deliveryType,
+      deliveryFeePayment: deliveryFeePayment,
+      driverName: driverName,
+      status: status,
+      items: convertedItems,
+      subtotal: grossSubtotalBase / rate,
+      discount: orderDiscountBase / rate,
+      deliveryFee: deliveryFeeBase / rate,
+      total: totalBase / rate,
+      paid: (paidBase != null && paidBase > 0) ? (paidBase / rate) : null,
+      notes: notes,
+      driverNotes: driverNotes,
+      currency: currCode,
+      exchangeRate: rate,
+      isOnlineOrder: true,
+    );
+    final safeFile = 'order_${refNumber.replaceAll(RegExp(r'[^a-zA-Z0-9_]'), '')}';
+    if (share) {
+      await PdfInvoiceService.sharePdf(bytes, '$safeFile.pdf');
+    } else {
+      await PdfInvoiceService.printPdf(bytes, safeFile);
+    }
+  }
+
+  Future<void> _printDraft(Map<String, dynamic> d, {bool share = false}) async {
+    final cust = d['customer'] is Map ? Map<String, dynamic>.from(d['customer']) : null;
+    final currId = d['currency_id'] != null ? Fmt.toInt(d['currency_id']) : _currencyId;
+    final cInfo = _currencyInfoById(currId);
+    final rate = cInfo['rate'] as double;
+
+    final rawList = (d['items'] is List) ? (d['items'] as List) : [];
+    final rawItemsBase = <Map<String, dynamic>>[];
+    double grossBase = 0.0;
+    double netAfterItemDiscBase = 0.0;
+    for (final e in rawList) {
+      if (e is! Map) continue;
+      final line = _OrderLine.fromJson(Map<String, dynamic>.from(e));
+      grossBase += line.unitPrice * line.quantity;
+      netAfterItemDiscBase += line.netTotal;
+      rawItemsBase.add({
+        'product_id': line.productId,
+        'product_name': line.name,
+        'quantity': line.quantity,
+        'unit_price': line.unitPrice,
+        'discount': line.discount,
+        'note': line.note,
+        'notes': line.note,
+        'line_total': line.netTotal,
+      });
+    }
+
+    final discType = (d['discount_type'] ?? 'fixed').toString();
+    final discVal = Fmt.toDouble(d['discount']);
+    final orderDiscBase = discType == 'percentage'
+        ? (netAfterItemDiscBase * (discVal.clamp(0.0, 100.0) / 100.0))
+        : (discVal * rate);
+    final delFeePayment = (d['delivery_fee_payment'] ?? 'مع الطلب').toString();
+    final delFeeBase = Fmt.toDouble(d['delivery_fee']) * rate;
+    final feeIncluded = delFeePayment == 'مع الطلب' ? delFeeBase : 0.0;
+    final totalBase = (netAfterItemDiscBase - orderDiscBase + feeIncluded).clamp(0.0, double.infinity);
+
+    String? drvName;
+    if (d['driver_id'] != null) {
+      final did = Fmt.toInt(d['driver_id']);
+      final match = _drivers.where((dr) => Fmt.toInt(dr['id']) == did).toList();
+      if (match.isNotEmpty) drvName = (match.first['name'] ?? '').toString();
+    }
+
+    final phones = <String>[];
+    if (cust != null) {
+      final mainP = (cust['mainPhone'] ?? '').toString().trim();
+      if (mainP.isNotEmpty) phones.add(mainP);
+      if (cust['extraPhones'] is List) {
+        for (final ep in (cust['extraPhones'] as List)) {
+          final s = ep.toString().trim();
+          if (s.isNotEmpty) phones.add(s);
+        }
+      }
+    }
+    final gov = (cust?['governorate'] ?? '').toString().trim();
+    final addr = (cust?['address'] ?? '').toString().trim();
+    final fullAddr = [gov, addr].where((s) => s.isNotEmpty).join(' - ');
+
+    await _printOrderPdfConverted(
+      title: 'مسودة طلب إنترنت',
+      refNumber: 'مسودة-${d['id']?.toString().substring((d['id'].toString().length - 4).clamp(0, d['id'].toString().length)) ?? ''}',
+      date: (d['date'] ?? Fmt.todayIso()).toString(),
+      customerName: (cust?['name'] ?? 'عميل غير محدد').toString(),
+      customerPhone: phones.join(' - '),
+      customerAddress: fullAddr,
+      paymentMethod: (d['payment_method'] ?? 'عند الاستلام').toString(),
+      deliveryType: (cust?['deliveryType'] ?? '').toString(),
+      deliveryFeePayment: delFeePayment,
+      driverName: drvName,
+      status: 'مسودة',
+      rawItemsBase: rawItemsBase,
+      grossSubtotalBase: grossBase,
+      orderDiscountBase: orderDiscBase,
+      deliveryFeeBase: delFeeBase,
+      totalBase: totalBase,
+      notes: (d['notes'] ?? '').toString(),
+      driverNotes: (d['driver_notes'] ?? '').toString(),
+      currencyId: currId,
+      share: share,
+    );
+  }
+
   // ---- Smart Phone Helpers ----
   static String _toWesternDigits(String input) {
     const ar = '٠١٢٣٤٥٦٧٨٩';
@@ -596,7 +769,16 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
     });
     if (!silent) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('تم حفظ المسودة محلياً بنجاح'), backgroundColor: AppTheme.success),
+        SnackBar(
+          content: const Text('تم حفظ المسودة محلياً بنجاح'),
+          backgroundColor: AppTheme.success,
+          duration: const Duration(seconds: 6),
+          action: SnackBarAction(
+            label: 'طباعة المسودة',
+            textColor: Colors.white,
+            onPressed: () => _printDraft(draft),
+          ),
+        ),
       );
     }
   }
@@ -1332,13 +1514,22 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                             final custName = cust != null ? (cust['name'] ?? cust['mainPhone'] ?? 'عميل').toString() : 'عميل غير محدد';
                             final itemCount = (d['items'] is List) ? (d['items'] as List).length : 0;
                             final tot = Fmt.toDouble(d['total']);
+                            final dCurrId = d['currency_id'] != null ? Fmt.toInt(d['currency_id']) : null;
+                            final dCurr = _currencyInfoById(dCurrId);
+                            final dRate = dCurr['rate'] as double;
+                            final dCode = dCurr['code'] as String;
                             return Card(
                               child: ListTile(
                                 title: Text(custName, style: const TextStyle(fontWeight: FontWeight.w800)),
-                                subtitle: Text('${d['date'] ?? ''} | الأصناف: $itemCount | الإجمالي: ${Fmt.money(tot)}'),
+                                subtitle: Text('${d['date'] ?? ''} | الأصناف: $itemCount | الإجمالي: ${Fmt.money(tot / dRate, currency: dCode)}'),
                                 trailing: Row(
                                   mainAxisSize: MainAxisSize.min,
                                   children: [
+                                    IconButton(
+                                      tooltip: 'طباعة المسودة',
+                                      icon: const Icon(Icons.print, color: AppTheme.primary),
+                                      onPressed: () => _printDraft(d),
+                                    ),
                                     ElevatedButton(
                                       style: ElevatedButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 10)),
                                       onPressed: () {
@@ -2002,6 +2193,10 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
         if (drv.isNotEmpty) snapDriverName = (drv.first['name'] ?? '').toString();
       }
       final snapPaid = isWalletPrepaid ? snapTotal : (isMixedPrepaid ? walAmt * _orderRate : 0.0);
+      final snapCurrId = _currencyId;
+      final snapRate = _orderRate;
+      final snapCurrCode = _orderCurrCode;
+      final snapDelFeePayment = _deliveryFeePayment;
 
       setState(() => _submitting = false);
 
@@ -2016,63 +2211,60 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
               Expanded(child: Text('${isEdit ? 'تم تحديث' : 'تم حفظ'} الطلب ${orderNum.isNotEmpty ? '#$orderNum' : ''}')),
             ],
           ),
-          content: Text('العميل: ${cust.name}\nالإجمالي النهائي: ${Fmt.money(snapTotal)}'),
+          content: Text('العميل: ${cust.name}\nالإجمالي النهائي: ${Fmt.money(snapTotal / snapRate, currency: snapCurrCode)}'),
           actions: [
             OutlinedButton.icon(
               icon: const Icon(Icons.print),
               label: const Text('طباعة'),
-              onPressed: () async {
-                final bytes = await PdfInvoiceService.buildInvoicePdf(
-                  title: 'فاتورة طلب إنترنت',
-                  refNumber: orderNum.isNotEmpty ? '#$orderNum' : 'جديد',
-                  date: Fmt.todayIso(),
-                  customerName: cust.name,
-                  customerPhone: allPhones.join(' - '),
-                  customerAddress: snapAddr,
-                  paymentMethod: snapPay,
-                  deliveryType: snapDelType,
-                  driverName: snapDriverName,
-                  status: _editingOrderStatus ?? 'جديد',
-                  items: snapItems,
-                  subtotal: snapGross,
-                  discount: snapOrderDisc,
-                  deliveryFee: snapDelivery,
-                  total: snapTotal,
-                  paid: snapPaid > 0 ? snapPaid : null,
-                  notes: snapOrderNote,
-                  driverNotes: snapDriverNote,
-                  isOnlineOrder: true,
-                );
-                await PdfInvoiceService.printPdf(bytes, 'order_$orderNum');
-              },
+              onPressed: () => _printOrderPdfConverted(
+                title: 'فاتورة طلب إنترنت',
+                refNumber: orderNum.isNotEmpty ? '#$orderNum' : 'جديد',
+                date: Fmt.todayIso(),
+                customerName: cust.name,
+                customerPhone: allPhones.join(' - '),
+                customerAddress: snapAddr,
+                paymentMethod: snapPay,
+                deliveryType: snapDelType,
+                deliveryFeePayment: snapDelFeePayment,
+                driverName: snapDriverName,
+                status: _editingOrderStatus ?? 'جديد',
+                rawItemsBase: snapItems,
+                grossSubtotalBase: snapGross,
+                orderDiscountBase: snapOrderDisc,
+                deliveryFeeBase: snapDelivery,
+                totalBase: snapTotal,
+                paidBase: snapPaid > 0 ? snapPaid : null,
+                notes: snapOrderNote,
+                driverNotes: snapDriverNote,
+                currencyId: snapCurrId,
+              ),
             ),
             OutlinedButton.icon(
               icon: const Icon(Icons.share),
               label: const Text('PDF'),
-              onPressed: () async {
-                final bytes = await PdfInvoiceService.buildInvoicePdf(
-                  title: 'فاتورة طلب إنترنت',
-                  refNumber: orderNum.isNotEmpty ? '#$orderNum' : 'جديد',
-                  date: Fmt.todayIso(),
-                  customerName: cust.name,
-                  customerPhone: allPhones.join(' - '),
-                  customerAddress: snapAddr,
-                  paymentMethod: snapPay,
-                  deliveryType: snapDelType,
-                  driverName: snapDriverName,
-                  status: _editingOrderStatus ?? 'جديد',
-                  items: snapItems,
-                  subtotal: snapGross,
-                  discount: snapOrderDisc,
-                  deliveryFee: snapDelivery,
-                  total: snapTotal,
-                  paid: snapPaid > 0 ? snapPaid : null,
-                  notes: snapOrderNote,
-                  driverNotes: snapDriverNote,
-                  isOnlineOrder: true,
-                );
-                await PdfInvoiceService.sharePdf(bytes, 'order_$orderNum.pdf');
-              },
+              onPressed: () => _printOrderPdfConverted(
+                title: 'فاتورة طلب إنترنت',
+                refNumber: orderNum.isNotEmpty ? '#$orderNum' : 'جديد',
+                date: Fmt.todayIso(),
+                customerName: cust.name,
+                customerPhone: allPhones.join(' - '),
+                customerAddress: snapAddr,
+                paymentMethod: snapPay,
+                deliveryType: snapDelType,
+                deliveryFeePayment: snapDelFeePayment,
+                driverName: snapDriverName,
+                status: _editingOrderStatus ?? 'جديد',
+                rawItemsBase: snapItems,
+                grossSubtotalBase: snapGross,
+                orderDiscountBase: snapOrderDisc,
+                deliveryFeeBase: snapDelivery,
+                totalBase: snapTotal,
+                paidBase: snapPaid > 0 ? snapPaid : null,
+                notes: snapOrderNote,
+                driverNotes: snapDriverNote,
+                currencyId: snapCurrId,
+                share: true,
+              ),
             ),
             ElevatedButton(
               onPressed: () {

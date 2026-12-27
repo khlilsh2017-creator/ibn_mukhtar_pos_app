@@ -319,6 +319,9 @@ class PdfInvoiceService {
     List<Map<String, dynamic>>? activityLog,
     List<Map<String, dynamic>>? statusLog,
     bool isOnlineOrder = false,
+    String? currency,
+    double exchangeRate = 1.0,
+    String? deliveryFeePayment,
   }) async {
     final resolvedRef = refNumber ?? invoiceNumber ?? '';
     final resolvedDate = date ?? dateStr ?? Fmt.todayIso();
@@ -328,6 +331,7 @@ class PdfInvoiceService {
     final resolvedPaid = paid ?? paidAmount;
     final resolvedLog = activityLog ?? statusLog;
     final resolvedIsOnline = isOnlineOrder || title.contains('إنترنت') || title.contains('طلب');
+    final currLabel = cleanText(currency);
     await _ensureAssets();
     final doc = pw.Document();
     final theme = pw.ThemeData.withFont(
@@ -384,6 +388,13 @@ class PdfInvoiceService {
       if (cleanText(deliveryType).isNotEmpty) {'k': 'نوع التوصيل', 'v': translateTerm(deliveryType)},
       if (cleanText(driverName).isNotEmpty) {'k': 'المندوب', 'v': cleanText(driverName)},
       if (cleanText(paymentMethod).isNotEmpty) {'k': 'طريقة الدفع', 'v': translateTerm(paymentMethod)},
+      if (cleanText(currency).isNotEmpty)
+        {
+          'k': 'العملة',
+          'v': (exchangeRate > 0 && (exchangeRate - 1.0).abs() > 0.0001)
+              ? '${cleanText(currency)} (سعر الصرف: ${Fmt.qty(exchangeRate)})'
+              : cleanText(currency),
+        },
     ];
 
     doc.addPage(
@@ -549,21 +560,26 @@ class PdfInvoiceService {
               ),
               child: pw.Column(
                 children: [
-                  _sumRow('المجموع قبل الخصم', Fmt.money(displayGrossSubtotal)),
+                  _sumRow('المجموع قبل الخصم', Fmt.money(displayGrossSubtotal, currency: currLabel)),
                   if (sumItemDiscounts > 0)
-                    _sumRow('إجمالي خصم المنتجات', '- ${Fmt.money(sumItemDiscounts)}', valueColor: PdfColor.fromHex('#B91C1C')),
+                    _sumRow('إجمالي خصم المنتجات', '- ${Fmt.money(sumItemDiscounts, currency: currLabel)}', valueColor: PdfColor.fromHex('#B91C1C')),
                   if (discount > 0)
-                    _sumRow('الخصم الإجمالي على الطلب', '- ${Fmt.money(discount)}', valueColor: PdfColor.fromHex('#B91C1C')),
+                    _sumRow('الخصم الإجمالي على الطلب', '- ${Fmt.money(discount, currency: currLabel)}', valueColor: PdfColor.fromHex('#B91C1C')),
                   if (sumItemDiscounts > 0 && discount > 0)
-                    _sumRow('إجمالي الخصم الكلي', '- ${Fmt.money(totalAllDiscounts)}', valueColor: PdfColor.fromHex('#991B1B'), bold: true),
+                    _sumRow('إجمالي الخصم الكلي', '- ${Fmt.money(totalAllDiscounts, currency: currLabel)}', valueColor: PdfColor.fromHex('#991B1B'), bold: true),
                   if (deliveryFee > 0 || resolvedIsOnline)
-                    _sumRow('رسوم التوصيل', Fmt.money(deliveryFee)),
+                    _sumRow(
+                      cleanText(deliveryFeePayment).isNotEmpty
+                          ? 'رسوم التوصيل (${cleanText(deliveryFeePayment)})'
+                          : 'رسوم التوصيل',
+                      Fmt.money(deliveryFee, currency: currLabel),
+                    ),
                   pw.Divider(color: PdfColor.fromHex('#CBD5E1'), height: 10),
-                  _sumRow('الإجمالي النهائي', Fmt.money(resolvedTotal), bold: true, fontSize: 12, valueColor: PdfColor.fromHex('#1D4ED8')),
+                  _sumRow('الإجمالي النهائي', Fmt.money(resolvedTotal, currency: currLabel), bold: true, fontSize: 12, valueColor: PdfColor.fromHex('#1D4ED8')),
                   if (resolvedPaid != null && resolvedPaid > 0) ...[
                     pw.SizedBox(height: 4),
-                    _sumRow('المدفوع', Fmt.money(resolvedPaid), valueColor: PdfColor.fromHex('#15803D')),
-                    _sumRow('المتبقي', Fmt.money((resolvedTotal - resolvedPaid).clamp(0, double.infinity)), bold: true),
+                    _sumRow('المدفوع', Fmt.money(resolvedPaid, currency: currLabel), valueColor: PdfColor.fromHex('#15803D')),
+                    _sumRow('المتبقي', Fmt.money((resolvedTotal - resolvedPaid).clamp(0, double.infinity), currency: currLabel), bold: true),
                   ],
                 ],
               ),
