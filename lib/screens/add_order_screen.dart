@@ -2416,10 +2416,9 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                 ],
               ),
               content: Text(
-                'الخادم غير متصل حالياً، تم حفظ الطلب في طابور المزامنة برقم مرجعي فريد لمنع التكرار وسيُرفع تلقائياً فور عودة الاتصال.
-
-العميل: ${queued.customerName}
-الإجمالي: ${Fmt.money(queued.totalBase / queued.exchangeRate, currency: queued.currencyCode)}',
+                'الخادم غير متصل حالياً، تم حفظ الطلب في طابور المزامنة برقم مرجعي فريد لمنع التكرار وسيُرفع تلقائياً فور عودة الاتصال.\n\n'
+                'العميل: ${queued.customerName}\n'
+                'الإجمالي: ${Fmt.money(queued.totalBase / queued.exchangeRate, currency: queued.currencyCode)}',
               ),
               actions: [
                 OutlinedButton.icon(
