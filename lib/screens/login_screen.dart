@@ -55,10 +55,16 @@ class _LoginScreenState extends State<LoginScreen> {
 
     try {
       final api = ApiClient.instance;
+      final lowerUrl = url.toLowerCase();
+      final isLocalUrl = lowerUrl.contains('192.168.') ||
+          lowerUrl.contains('10.') ||
+          lowerUrl.contains('172.') ||
+          lowerUrl.contains('localhost') ||
+          lowerUrl.contains('127.0.0.1');
       await api.saveServerConfig(
-        tunnelUrl: api.useLan ? api.tunnelUrl : url,
-        lanUrl: api.useLan ? url : api.lanUrl,
-        useLan: api.useLan,
+        tunnelUrl: isLocalUrl ? api.tunnelUrl : url,
+        lanUrl: isLocalUrl ? url : api.lanUrl,
+        mode: api.connectionMode,
       );
       await api.login(user, pass);
       NotificationService.instance.startPolling();

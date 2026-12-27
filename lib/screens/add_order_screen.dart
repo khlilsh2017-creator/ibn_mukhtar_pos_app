@@ -6,6 +6,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../core/api_client.dart';
 import '../core/app_theme.dart';
 import '../core/formatters.dart';
+import '../core/offline_order_queue.dart';
 import '../core/pdf_invoice_service.dart';
 import '../widgets/barcode_scanner_sheet.dart';
 import '../widgets/notifications_sheet.dart';
@@ -171,6 +172,7 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
   _SelectedCustomer? _customer;
   int? _editingOrderId;
   String? _editingOrderStatus;
+  String? _editingOfflineLocalId;
   String? _currentDraftId;
 
   String _paymentMethod = 'عند الاستلام';
@@ -262,28 +264,70 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
     final api = ApiClient.instance;
     if (_products.isEmpty && mounted) setState(() => _loading = true);
 
+    // 1. Hydrate metadata immediately from local phone cache (zero delay + works offline)
+    try {
+      final cachedMeta = await Future.wait([
+        api.loadCache('drivers_catalog'),
+        api.loadCache('wallets_catalog'),
+        api.loadCache('currencies_catalog'),
+        api.loadCache('categories_catalog'),
+      ]);
+      if (mounted) {
+        final cDrv = ApiClient.extractList(cachedMeta[0]).where((d) => d['is_active'] != 0 && d['is_active'] != false).toList();
+        final cWal = ApiClient.extractList(cachedMeta[1]);
+        final cCur = ApiClient.extractList(cachedMeta[2]);
+        final cCat = ApiClient.extractList(cachedMeta[3]);
+        int? baseCurrId = _currencyId;
+        if (baseCurrId == null && cCur.isNotEmpty) {
+          final base = cCur.where((c) => c['is_base'] == 1 || c['is_base'] == true).toList();
+          baseCurrId = Fmt.toInt((base.isNotEmpty ? base.first : cCur.first)['id']);
+        }
+        if (cDrv.isNotEmpty || cWal.isNotEmpty || cCur.isNotEmpty || cCat.isNotEmpty) {
+          setState(() {
+            if (cDrv.isNotEmpty) _drivers = cDrv;
+            if (cWal.isNotEmpty) _wallets = cWal;
+            if (cCur.isNotEmpty) _currencies = cCur;
+            if (cCat.isNotEmpty) _categories = cCat;
+            _currencyId = baseCurrId;
+            if (_walletId == null && cWal.isNotEmpty) _walletId = Fmt.toInt(cWal.first['id']);
+          });
+        }
+      }
+    } catch (_) {}
+
+    // 2. Refresh live metadata from active route (LAN or Cloud) and persist back to local cache
     Future<void> loadMeta() async {
       try {
         await api.loadShopSettings(force: forceSettings);
         final res = await Future.wait([
-          api.get('/drivers').catchError((_) => []),
-          api.get('/wallets').catchError((_) => []),
-          api.get('/currencies').catchError((_) => []),
-          api.get('/categories', query: {'flat': 1}).catchError((_) => []),
+          api.get('/drivers', retries: 1).catchError((_) => null),
+          api.get('/wallets', retries: 1).catchError((_) => null),
+          api.get('/currencies', retries: 1).catchError((_) => null),
+          api.get('/categories', query: {'flat': 1}, retries: 1).catchError((_) => null),
         ]);
         if (!mounted) return;
-        final walls = ApiClient.extractList(res[1]);
-        final currs = ApiClient.extractList(res[2]);
+        final drvs = res[0] != null
+            ? ApiClient.extractList(res[0]).where((d) => d['is_active'] != 0 && d['is_active'] != false).toList()
+            : _drivers;
+        final walls = res[1] != null ? ApiClient.extractList(res[1]) : _wallets;
+        final currs = res[2] != null ? ApiClient.extractList(res[2]) : _currencies;
+        final cats = res[3] != null ? ApiClient.extractList(res[3]) : _categories;
+
+        if (res[0] != null && drvs.isNotEmpty) unawaited(api.saveCache('drivers_catalog', drvs));
+        if (res[1] != null && walls.isNotEmpty) unawaited(api.saveCache('wallets_catalog', walls));
+        if (res[2] != null && currs.isNotEmpty) unawaited(api.saveCache('currencies_catalog', currs));
+        if (res[3] != null && cats.isNotEmpty) unawaited(api.saveCache('categories_catalog', cats));
+
         int? baseCurrId = _currencyId;
         if (baseCurrId == null && currs.isNotEmpty) {
           final base = currs.where((c) => c['is_base'] == 1 || c['is_base'] == true).toList();
           baseCurrId = Fmt.toInt((base.isNotEmpty ? base.first : currs.first)['id']);
         }
         setState(() {
-          _drivers = ApiClient.extractList(res[0]).where((d) => d['is_active'] != 0 && d['is_active'] != false).toList();
+          _drivers = drvs;
           _wallets = walls;
           _currencies = currs;
-          _categories = ApiClient.extractList(res[3]);
+          _categories = cats;
           _currencyId = baseCurrId;
           if (_walletId == null && walls.isNotEmpty) _walletId = Fmt.toInt(walls.first['id']);
         });
@@ -876,6 +920,27 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                   final list = ApiClient.extractList(r2);
                   if (list.isNotEmpty) matched = list.first;
                 } catch (_) {}
+              }
+              if (matched == null) {
+                final localHit = OfflineOrderQueue.instance.findLocalCustomerByPhone(phone);
+                if (localHit != null) {
+                  matched = {
+                    'id': localHit['id'],
+                    'name': localHit['name'],
+                    'address': localHit['address'],
+                    'governorate': localHit['governorate'],
+                    'delivery_type': localHit['deliveryType'],
+                  };
+                }
+              } else {
+                unawaited(OfflineOrderQueue.instance.saveLocalCustomer({
+                  'id': matched['id'],
+                  'mainPhone': phone,
+                  'name': (matched['name'] ?? '').toString().trim(),
+                  'address': (matched['address'] ?? matched['default_address'] ?? '').toString().trim(),
+                  'governorate': (matched['governorate'] ?? 'صنعاء').toString().trim(),
+                  'deliveryType': (matched['delivery_type'] ?? 'داخل صنعاء').toString().trim(),
+                }));
               }
               if (!ctx.mounted) return;
               if (matched != null) {
@@ -2144,6 +2209,7 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
       _customer = null;
       _editingOrderId = null;
       _editingOrderStatus = null;
+      _editingOfflineLocalId = null;
       _currentDraftId = null;
       _deliveryFeeCtrl.text = '0';
       _discountCtrl.text = '0';
@@ -2226,6 +2292,52 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
           : (isMixedPrepaid ? Fmt.toDouble(_prepaidWalletCtrl.text) : 0.0);
       final cashAmt = isMixedPrepaid ? Fmt.toDouble(_remainingCashCtrl.text) : 0.0;
 
+      String? resolvedDriverName;
+      if (_driverId != null) {
+        final drv = _drivers.where((d) => Fmt.toInt(d['id']) == _driverId).toList();
+        if (drv.isNotEmpty) resolvedDriverName = (drv.first['name'] ?? '').toString();
+      }
+      final snapPaidForQueue = isWalletPrepaid ? _grandTotalBase : (isMixedPrepaid ? walAmt * _orderRate : 0.0);
+
+      // If editing an existing pending offline order, update it in place without duplicating
+      if (_editingOfflineLocalId != null) {
+        final localId = _editingOfflineLocalId!;
+        await OfflineOrderQueue.instance.updatePending(
+          localId,
+          customer: cust.toJson(),
+          items: _items.map((e) => e.toJson()).toList(),
+          discountText: _discountCtrl.text,
+          discountType: _orderDiscountType,
+          deliveryFeeText: _deliveryFeeCtrl.text,
+          deliveryFeePayment: _deliveryFeePayment,
+          paymentMethod: _paymentMethod,
+          walletId: _walletId,
+          prepaidWalletAmount: walAmt,
+          prepaidCashAmount: cashAmt,
+          driverId: _driverId,
+          driverName: resolvedDriverName ?? '',
+          currencyId: _currencyId,
+          currencyCode: _orderCurrCode,
+          exchangeRate: _orderRate,
+          notes: _notesCtrl.text.trim(),
+          driverNotes: _driverNotesCtrl.text.trim(),
+          grossSubtotalBase: _grossSubtotalBase,
+          orderDiscountBase: _orderDiscountBase,
+          deliveryFeeBase: _deliveryFeeBase,
+          totalBase: _grandTotalBase,
+          paidBase: snapPaidForQueue,
+        );
+        if (!mounted) return;
+        setState(() => _submitting = false);
+        _resetForm(showToast: false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('تم تحديث الطلب المحلي بنجاح'), backgroundColor: AppTheme.success),
+        );
+        unawaited(OfflineOrderQueue.instance.syncAll());
+        return;
+      }
+
+      final clientReqId = OfflineOrderQueue.instance.generateClientRequestId();
       final payload = <String, dynamic>{
         if (cust.id != null) 'customer_id': cust.id,
         'customer_name': cust.name,
@@ -2250,14 +2362,98 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
         'total_amount': _grandTotalBase,
         'notes': combinedNotes,
         if (_driverId != null) 'driver_id': _driverId,
-        if (_editingOrderId == null) 'client_request_id': 'mob_ord_${DateTime.now().millisecondsSinceEpoch}',
+        if (_editingOrderId == null) 'client_request_id': clientReqId,
         'items': itemsPayload,
       };
 
       final isEdit = _editingOrderId != null;
-      final res = isEdit
-          ? await ApiClient.instance.put('/online-orders/$_editingOrderId', payload)
-          : await ApiClient.instance.post('/online-orders', payload);
+      dynamic res;
+      try {
+        res = isEdit
+            ? await ApiClient.instance.put('/online-orders/$_editingOrderId', payload)
+            : await ApiClient.instance.post('/online-orders', payload);
+      } catch (netErr) {
+        if (!isEdit && OfflineOrderQueue.isNetworkError(netErr)) {
+          final queued = await OfflineOrderQueue.instance.enqueue(
+            clientRequestId: clientReqId,
+            customer: cust.toJson(),
+            items: _items.map((e) => e.toJson()).toList(),
+            discountText: _discountCtrl.text,
+            discountType: _orderDiscountType,
+            deliveryFeeText: _deliveryFeeCtrl.text,
+            deliveryFeePayment: _deliveryFeePayment,
+            paymentMethod: _paymentMethod,
+            walletId: _walletId,
+            prepaidWalletAmount: walAmt,
+            prepaidCashAmount: cashAmt,
+            driverId: _driverId,
+            driverName: resolvedDriverName ?? '',
+            currencyId: _currencyId,
+            currencyCode: _orderCurrCode,
+            exchangeRate: _orderRate,
+            notes: _notesCtrl.text.trim(),
+            driverNotes: _driverNotesCtrl.text.trim(),
+            grossSubtotalBase: _grossSubtotalBase,
+            orderDiscountBase: _orderDiscountBase,
+            deliveryFeeBase: _deliveryFeeBase,
+            totalBase: _grandTotalBase,
+            paidBase: snapPaidForQueue,
+          );
+          if (_currentDraftId != null) {
+            await _deleteDraftById(_currentDraftId!);
+          }
+          if (!mounted) return;
+          setState(() => _submitting = false);
+          await showDialog(
+            context: context,
+            barrierDismissible: false,
+            builder: (dCtx) => AlertDialog(
+              title: const Row(
+                children: [
+                  Icon(Icons.cloud_off, color: AppTheme.warning),
+                  SizedBox(width: 8),
+                  Expanded(child: Text('تم الحفظ محلياً (غير مزامن)')),
+                ],
+              ),
+              content: Text(
+                'الخادم غير متصل حالياً، تم حفظ الطلب في طابور المزامنة برقم مرجعي فريد لمنع التكرار وسيُرفع تلقائياً فور عودة الاتصال.
+
+العميل: ${queued.customerName}
+الإجمالي: ${Fmt.money(queued.totalBase / queued.exchangeRate, currency: queued.currencyCode)}',
+              ),
+              actions: [
+                OutlinedButton.icon(
+                  icon: const Icon(Icons.print),
+                  label: const Text('طباعة'),
+                  onPressed: () => _printOfflineOrder(queued),
+                ),
+                OutlinedButton.icon(
+                  icon: const Icon(Icons.share),
+                  label: const Text('PDF'),
+                  onPressed: () => _printOfflineOrder(queued, share: true),
+                ),
+                OutlinedButton(
+                  onPressed: () {
+                    Navigator.pop(dCtx);
+                    _resetForm(showToast: false);
+                    _openOfflineOrdersModal();
+                  },
+                  child: const Text('طابور المزامنة'),
+                ),
+                ElevatedButton(
+                  onPressed: () {
+                    Navigator.pop(dCtx);
+                    _resetForm(showToast: false);
+                  },
+                  child: const Text('طلب جديد'),
+                ),
+              ],
+            ),
+          );
+          return;
+        }
+        rethrow;
+      }
 
       if (!mounted) return;
       final orderNum = (res is Map ? (res['order_id'] ?? res['id'] ?? (res['order'] is Map ? res['order']['id'] : null)) : null)?.toString() ?? (_editingOrderId?.toString() ?? '');
@@ -2385,6 +2581,300 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
     }
   }
 
+  Future<void> _printOfflineOrder(OfflineOrderItem item, {bool share = false}) async {
+    final cust = item.customer;
+    final phones = <String>[];
+    final mp = (cust['mainPhone'] ?? '').toString().trim();
+    if (mp.isNotEmpty) phones.add(mp);
+    if (cust['extraPhones'] is List) {
+      for (final ep in (cust['extraPhones'] as List)) {
+        final s = ep.toString().trim();
+        if (s.isNotEmpty) phones.add(s);
+      }
+    }
+    final gov = (cust['governorate'] ?? '').toString().trim();
+    final addr = (cust['address'] ?? '').toString().trim();
+    final fullAddr = [gov, addr].where((s) => s.isNotEmpty).join(' - ');
+    final rawItemsBase = item.items.map((e) {
+      final qty = Fmt.toDouble(e['quantity'], 1.0);
+      final unit = Fmt.toDouble(e['unitPrice'] ?? e['unit_price']);
+      final disc = Fmt.toDouble(e['discount']);
+      return {
+        'product_id': Fmt.toInt(e['productId'] ?? e['product_id']),
+        'product_name': (e['name'] ?? e['product_name'] ?? 'صنف').toString(),
+        'quantity': qty,
+        'unit_price': unit,
+        'discount': disc,
+        'note': (e['note'] ?? '').toString(),
+        'line_total': ((unit - disc).clamp(0.0, double.infinity)) * qty,
+      };
+    }).toList();
+
+    final ref = item.serverOrderId != null
+        ? '#${item.serverOrderId}'
+        : 'محلي-${item.localId.substring((item.localId.length - 4).clamp(0, item.localId.length))}';
+    await _printOrderPdfConverted(
+      title: item.status == 'synced' ? 'فاتورة طلب إنترنت' : 'فاتورة طلب (غير مزامن)',
+      refNumber: ref,
+      date: Fmt.dateShort(item.createdAt),
+      customerName: item.customerName,
+      customerPhone: phones.join(' - '),
+      customerAddress: fullAddr,
+      paymentMethod: item.paymentMethod,
+      deliveryType: (cust['deliveryType'] ?? '').toString(),
+      deliveryFeePayment: item.deliveryFeePayment,
+      driverName: item.driverName,
+      status: item.status == 'synced' ? 'تمت المزامنة' : 'غير مزامن',
+      rawItemsBase: rawItemsBase,
+      grossSubtotalBase: item.grossSubtotalBase,
+      orderDiscountBase: item.orderDiscountBase,
+      deliveryFeeBase: item.deliveryFeeBase,
+      totalBase: item.totalBase,
+      paidBase: item.paidBase > 0 ? item.paidBase : null,
+      notes: item.notes,
+      driverNotes: item.driverNotes,
+      currencyId: item.currencyId,
+      share: share,
+    );
+  }
+
+  void _loadOfflineOrderForEdit(OfflineOrderItem item) {
+    _resetForm(showToast: false);
+    setState(() {
+      _editingOfflineLocalId = item.localId;
+      _currencyId = item.currencyId ?? _currencyId;
+      _customer = _SelectedCustomer.fromJson(item.customer);
+      for (final e in item.items) {
+        _items.add(_OrderLine.fromJson(e));
+      }
+      _discountCtrl.text = item.discountText;
+      _orderDiscountType = item.discountType;
+      _deliveryFeeCtrl.text = item.deliveryFeeText;
+      _deliveryFeePayment = item.deliveryFeePayment;
+      _paymentMethod = item.paymentMethod;
+      _walletId = item.walletId ?? _walletId;
+      _prepaidWalletCtrl.text = item.prepaidWalletAmount > 0 ? item.prepaidWalletAmount.toStringAsFixed(2) : '0';
+      _remainingCashCtrl.text = item.prepaidCashAmount > 0 ? item.prepaidCashAmount.toStringAsFixed(2) : '0';
+      _driverId = item.driverId;
+      _notesCtrl.text = item.notes;
+      _driverNotesCtrl.text = item.driverNotes;
+    });
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('تم تحميل الطلب المحلي للتعديل'), backgroundColor: AppTheme.warning),
+    );
+  }
+
+  Future<void> _openOfflineOrdersModal() async {
+    final queue = OfflineOrderQueue.instance;
+    final api = ApiClient.instance;
+    final cacheAge = await api.cacheAgeLabel(_prefShowArchived ? 'products_catalog_all' : 'products_catalog');
+    if (!mounted) return;
+    await showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(22))),
+      builder: (ctx) => ListenableBuilder(
+        listenable: Listenable.merge([queue, api]),
+        builder: (ctx, _) {
+          final all = queue.allItems;
+          final routeColor = api.activeRoute == ActiveRouteState.lan
+              ? AppTheme.success
+              : (api.activeRoute == ActiveRouteState.tunnel ? AppTheme.primary : AppTheme.warning);
+          return DraggableScrollableSheet(
+            expand: false,
+            initialChildSize: 0.78,
+            maxChildSize: 0.94,
+            builder: (_, scrollCtrl) => Padding(
+              padding: const EdgeInsets.fromLTRB(14, 14, 14, 16),
+              child: Column(
+                children: [
+                  Row(
+                    children: [
+                      const Icon(Icons.cloud_sync_outlined, color: AppTheme.primary),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          'طابور المزامنة والاتصال (${queue.pendingCount} بانتظار الرفع)',
+                          style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 15),
+                        ),
+                      ),
+                      IconButton(icon: const Icon(Icons.close), onPressed: () => Navigator.pop(ctx)),
+                    ],
+                  ),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                    decoration: BoxDecoration(
+                      color: routeColor.withOpacity(0.1),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: routeColor.withOpacity(0.4)),
+                    ),
+                    child: Row(
+                      children: [
+                        Icon(
+                          api.activeRoute == ActiveRouteState.lan
+                              ? Icons.wifi
+                              : (api.activeRoute == ActiveRouteState.tunnel ? Icons.cloud_done_outlined : Icons.cloud_off),
+                          size: 18,
+                          color: routeColor,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(api.activeRouteLabel, style: TextStyle(fontWeight: FontWeight.w800, fontSize: 12.5, color: routeColor)),
+                              if (cacheAge != null)
+                                Text('نسخة المنتجات المحلية: $cacheAge (${_products.length} منتج)', style: const TextStyle(fontSize: 11, color: Colors.grey)),
+                            ],
+                          ),
+                        ),
+                        TextButton(
+                          onPressed: api.isResolvingRoute
+                              ? null
+                              : () async {
+                                  await api.resolveBestConnection(allowSubnetScan: true, silent: false);
+                                },
+                          child: Text(api.isResolvingRoute ? 'فحص...' : 'فحص الشبكة', style: const TextStyle(fontSize: 11.5)),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: ElevatedButton.icon(
+                          icon: queue.isSyncing
+                              ? const SizedBox(width: 15, height: 15, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
+                              : const Icon(Icons.sync, size: 18),
+                          label: Text(queue.isSyncing ? 'جاري المزامنة...' : 'مزامنة الكل الآن'),
+                          onPressed: (queue.isSyncing || queue.pendingCount == 0)
+                              ? null
+                              : () async {
+                                  final r = await queue.syncAll(includeFailed: true);
+                                  if (mounted) {
+                                    ScaffoldMessenger.of(context).showSnackBar(
+                                      SnackBar(
+                                        content: Text('تمت مزامنة ${r.syncedCount} طلب — المتبقي: ${r.remainingCount}'),
+                                        backgroundColor: r.syncedCount > 0 ? AppTheme.success : AppTheme.warning,
+                                      ),
+                                    );
+                                  }
+                                },
+                        ),
+                      ),
+                      if (queue.syncedItems.isNotEmpty) ...[
+                        const SizedBox(width: 8),
+                        OutlinedButton(
+                          onPressed: () => queue.clearSynced(),
+                          child: const Text('مسح المكتمل'),
+                        ),
+                      ],
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  Expanded(
+                    child: all.isEmpty
+                        ? const Center(child: Text('لا توجد طلبات في الطابور المحلي حالياً', style: TextStyle(color: Colors.grey)))
+                        : ListView.separated(
+                            controller: scrollCtrl,
+                            itemCount: all.length,
+                            separatorBuilder: (_, __) => const SizedBox(height: 6),
+                            itemBuilder: (_, i) {
+                              final item = all[i];
+                              final isSynced = item.status == 'synced';
+                              final isFailed = item.status == 'failed';
+                              final isSyncingItem = item.status == 'syncing';
+                              final stColor = isSynced
+                                  ? AppTheme.success
+                                  : (isFailed ? AppTheme.danger : (isSyncingItem ? AppTheme.primary : AppTheme.warning));
+                              final stText = isSynced
+                                  ? 'تمت المزامنة ${item.serverOrderId != null ? '#${item.serverOrderId}' : ''}'
+                                  : (isFailed ? 'فشل' : (isSyncingItem ? 'جاري الرفع...' : 'غير مزامن'));
+                              return Card(
+                                child: Padding(
+                                  padding: const EdgeInsets.all(10),
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      Row(
+                                        children: [
+                                          Expanded(
+                                            child: Text(
+                                              item.customerName,
+                                              style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 13.5),
+                                              overflow: TextOverflow.ellipsis,
+                                            ),
+                                          ),
+                                          Container(
+                                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                                            decoration: BoxDecoration(
+                                              color: stColor.withOpacity(0.12),
+                                              borderRadius: BorderRadius.circular(10),
+                                            ),
+                                            child: Text(stText, style: TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: stColor)),
+                                          ),
+                                        ],
+                                      ),
+                                      const SizedBox(height: 3),
+                                      Row(
+                                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                        children: [
+                                          Text('${item.customerPhone} | الأصناف: ${item.items.length}',
+                                              style: const TextStyle(fontSize: 11.5, color: Colors.grey)),
+                                          Text(
+                                            Fmt.money(item.totalBase / item.exchangeRate, currency: item.currencyCode),
+                                            style: const TextStyle(fontWeight: FontWeight.w900, color: AppTheme.primary),
+                                          ),
+                                        ],
+                                      ),
+                                      if (item.lastError != null && item.lastError!.isNotEmpty && !isSynced) ...[
+                                        const SizedBox(height: 4),
+                                        Text(item.lastError!, style: const TextStyle(fontSize: 11, color: AppTheme.danger)),
+                                      ],
+                                      const SizedBox(height: 6),
+                                      Row(
+                                        children: [
+                                          OutlinedButton.icon(
+                                            icon: const Icon(Icons.print, size: 15),
+                                            label: const Text('طباعة', style: TextStyle(fontSize: 11.5)),
+                                            onPressed: () => _printOfflineOrder(item),
+                                          ),
+                                          const SizedBox(width: 6),
+                                          if (!isSynced && !isSyncingItem) ...[
+                                            ElevatedButton.icon(
+                                              icon: const Icon(Icons.edit, size: 15),
+                                              label: const Text('تعديل', style: TextStyle(fontSize: 11.5)),
+                                              onPressed: () {
+                                                Navigator.pop(ctx);
+                                                _loadOfflineOrderForEdit(item);
+                                              },
+                                            ),
+                                            const SizedBox(width: 6),
+                                            IconButton(
+                                              tooltip: 'حذف',
+                                              icon: const Icon(Icons.delete_outline, color: AppTheme.danger),
+                                              onPressed: () => queue.remove(item.localId),
+                                            ),
+                                          ],
+                                        ],
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              );
+                            },
+                          ),
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
   Widget _statusBadge(String text, Color color, IconData icon) => Container(
         padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
         decoration: BoxDecoration(
@@ -2426,8 +2916,57 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
         leading: widget.embedded && widget.onOpenDrawer != null
             ? IconButton(tooltip: 'القائمة الجانبية', icon: const Icon(Icons.menu), onPressed: widget.onOpenDrawer)
             : null,
-        title: Text(_editingOrderId != null ? 'تعديل طلب #$_editingOrderId' : 'إنشاء طلب إنترنت'),
+        title: Text(
+          _editingOfflineLocalId != null
+              ? 'تعديل طلب محلي'
+              : (_editingOrderId != null ? 'تعديل طلب #$_editingOrderId' : 'إنشاء طلب إنترنت'),
+          style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
+        ),
         actions: [
+          ListenableBuilder(
+            listenable: Listenable.merge([ApiClient.instance, OfflineOrderQueue.instance]),
+            builder: (_, __) {
+              final api = ApiClient.instance;
+              final pending = OfflineOrderQueue.instance.pendingCount;
+              final col = api.activeRoute == ActiveRouteState.lan
+                  ? AppTheme.success
+                  : (api.activeRoute == ActiveRouteState.tunnel ? AppTheme.primary : AppTheme.warning);
+              final shortTxt = api.activeRoute == ActiveRouteState.lan
+                  ? 'محلي'
+                  : (api.activeRoute == ActiveRouteState.tunnel ? 'سحابي' : 'أوفلاين');
+              return Padding(
+                padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 2),
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(18),
+                  onTap: _openOfflineOrdersModal,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                    decoration: BoxDecoration(
+                      color: col.withOpacity(0.14),
+                      borderRadius: BorderRadius.circular(18),
+                      border: Border.all(color: col.withOpacity(0.45)),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Container(width: 7, height: 7, decoration: BoxDecoration(color: col, shape: BoxShape.circle)),
+                        const SizedBox(width: 4),
+                        Text(shortTxt, style: TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: col)),
+                        if (pending > 0) ...[
+                          const SizedBox(width: 5),
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                            decoration: BoxDecoration(color: AppTheme.danger, borderRadius: BorderRadius.circular(10)),
+                            child: Text('$pending', style: const TextStyle(color: Colors.white, fontSize: 10, fontWeight: FontWeight.w900)),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ),
+              );
+            },
+          ),
           IconButton(tooltip: 'إعدادات شاشة الطلب', icon: const Icon(Icons.tune), onPressed: _openSettingsSheet),
           IconButton(tooltip: 'تحديث', icon: const Icon(Icons.refresh), onPressed: () => _loadData(forceSettings: true)),
           const NotificationBellButton(),

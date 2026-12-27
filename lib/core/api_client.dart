@@ -1,9 +1,26 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
+
+enum ConnectionMode { auto, lan, tunnel }
+
+enum ActiveRouteState { lan, tunnel, offline }
+
+class DiscoveredLanServer {
+  final String url;
+  final int latencyMs;
+  final String subnet;
+
+  const DiscoveredLanServer({
+    required this.url,
+    required this.latencyMs,
+    required this.subnet,
+  });
+}
 
 class ApiException implements Exception {
   final int statusCode;
@@ -16,30 +33,39 @@ class ApiException implements Exception {
   String toString() => message;
 }
 
-class ApiClient {
+class ApiClient extends ChangeNotifier {
   ApiClient._internal();
   static final ApiClient instance = ApiClient._internal();
 
   static const _keyTunnelUrl = 'pos_tunnel_url';
   static const _keyLanUrl = 'pos_lan_url';
   static const _keyUseLan = 'pos_use_lan';
+  static const _keyConnMode = 'pos_connection_mode';
+  static const _keySubnetLanMap = 'pos_subnet_lan_map';
   static const _keyToken = 'pos_jwt_token';
   static const _keyUserJson = 'pos_user_json';
   static const _keyShopName = 'pos_shop_name';
   static const _keyShopPhone = 'pos_shop_phone';
   static const _keyShopAddress = 'pos_shop_address';
   static const _keyInvoiceFooter = 'pos_invoice_footer';
+  static const _keyAllowNegStock = 'pos_allow_neg_stock';
+  static const _keyAllowBelowCost = 'pos_allow_below_cost';
 
   final FlutterSecureStorage _secure = const FlutterSecureStorage();
   final http.Client _http = http.Client();
   final Map<String, dynamic> _memCache = {};
+  final Map<String, int> _cacheTimestamps = {};
+  final Map<String, String> _subnetLanMap = {};
 
   static const String defaultTunnelUrl = 'https://cashier.ibnalmukhtar.com';
   static const String defaultLanUrl = 'http://192.168.1.102:3000';
 
   String _tunnelUrl = defaultTunnelUrl;
   String _lanUrl = defaultLanUrl;
-  bool _useLan = false;
+  ConnectionMode _connectionMode = ConnectionMode.auto;
+  ActiveRouteState _activeRoute = ActiveRouteState.tunnel;
+  bool _resolvingRoute = false;
+  String? _currentSubnet;
   String? _token;
   Map<String, dynamic>? _currentUser;
   String shopName = 'لمسات منزلية';
@@ -52,13 +78,32 @@ class ApiClient {
 
   String get tunnelUrl => _tunnelUrl;
   String get lanUrl => _lanUrl;
-  bool get useLan => _useLan;
+  ConnectionMode get connectionMode => _connectionMode;
+  ActiveRouteState get activeRoute => _activeRoute;
+  bool get isResolvingRoute => _resolvingRoute;
+  String? get currentSubnet => _currentSubnet;
+  Map<String, String> get subnetLanMap => Map.unmodifiable(_subnetLanMap);
+  bool get useLan => _activeRoute == ActiveRouteState.lan;
+  bool get isOffline => _activeRoute == ActiveRouteState.offline;
   String? get token => _token;
   Map<String, dynamic>? get currentUser => _currentUser;
   bool get isLoggedIn => _token != null && _token!.isNotEmpty;
 
+  String get activeRouteLabel {
+    switch (_activeRoute) {
+      case ActiveRouteState.lan:
+        return 'محلي سريع (LAN)';
+      case ActiveRouteState.tunnel:
+        return 'سحابي (Cloudflare)';
+      case ActiveRouteState.offline:
+        return 'بدون اتصال (محلي)';
+    }
+  }
+
   String get activeBaseUrl {
-    final raw = _useLan ? _lanUrl : _tunnelUrl;
+    if (_connectionMode == ConnectionMode.lan) return _normalizeBaseUrl(_lanUrl);
+    if (_connectionMode == ConnectionMode.tunnel) return _normalizeBaseUrl(_tunnelUrl);
+    final raw = _activeRoute == ActiveRouteState.lan ? _lanUrl : _tunnelUrl;
     return _normalizeBaseUrl(raw);
   }
 
@@ -74,13 +119,69 @@ class ApiClient {
     return u;
   }
 
+  static int _extractPort(String rawUrl, {int fallback = 3000}) {
+    try {
+      final uri = Uri.parse(_normalizeBaseUrl(rawUrl));
+      if (uri.hasPort && uri.port > 0) return uri.port;
+    } catch (_) {}
+    return fallback;
+  }
+
+  static bool _isPrivateLanIp(String ip) {
+    final parts = ip.split('.');
+    if (parts.length != 4) return false;
+    final a = int.tryParse(parts[0]) ?? -1;
+    final b = int.tryParse(parts[1]) ?? -1;
+    if (a == 192 && b == 168) return true;
+    if (a == 10) return true;
+    if (a == 172 && b >= 16 && b <= 31) return true;
+    return false;
+  }
+
+  static String? _subnetOfIp(String ip) {
+    final parts = ip.split('.');
+    if (parts.length != 4) return null;
+    return '${parts[0]}.${parts[1]}.${parts[2]}';
+  }
+
   Future<void> init() async {
     final prefs = await SharedPreferences.getInstance();
     final savedTunnel = prefs.getString(_keyTunnelUrl);
     _tunnelUrl = (savedTunnel != null && savedTunnel.trim().isNotEmpty) ? savedTunnel : defaultTunnelUrl;
     final savedLan = prefs.getString(_keyLanUrl);
     _lanUrl = (savedLan != null && savedLan.trim().isNotEmpty) ? savedLan : defaultLanUrl;
-    _useLan = prefs.getBool(_keyUseLan) ?? false;
+
+    final savedMode = prefs.getString(_keyConnMode);
+    if (savedMode == 'lan') {
+      _connectionMode = ConnectionMode.lan;
+      _activeRoute = ActiveRouteState.lan;
+    } else if (savedMode == 'tunnel') {
+      _connectionMode = ConnectionMode.tunnel;
+      _activeRoute = ActiveRouteState.tunnel;
+    } else if (savedMode == 'auto') {
+      _connectionMode = ConnectionMode.auto;
+      _activeRoute = ActiveRouteState.tunnel;
+    } else {
+      // Default to Smart Auto for seamless LAN <-> Cloud switching
+      final legacyUseLan = prefs.getBool(_keyUseLan) ?? false;
+      _connectionMode = ConnectionMode.auto;
+      _activeRoute = legacyUseLan ? ActiveRouteState.lan : ActiveRouteState.tunnel;
+    }
+
+    final mapRaw = prefs.getString(_keySubnetLanMap);
+    if (mapRaw != null && mapRaw.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(mapRaw);
+        if (decoded is Map) {
+          decoded.forEach((k, v) {
+            if (v != null && v.toString().isNotEmpty) {
+              _subnetLanMap[k.toString()] = _normalizeBaseUrl(v.toString());
+            }
+          });
+        }
+      } catch (_) {}
+    }
+
     _token = await _secure.read(key: _keyToken);
     final userStr = await _secure.read(key: _keyUserJson);
     if (userStr != null && userStr.isNotEmpty) {
@@ -93,6 +194,238 @@ class ApiClient {
     shopPhone = prefs.getString(_keyShopPhone) ?? '';
     shopAddress = prefs.getString(_keyShopAddress) ?? '';
     invoiceFooter = prefs.getString(_keyInvoiceFooter) ?? '';
+    allowNegativeStock = prefs.getBool(_keyAllowNegStock) ?? false;
+    allowBelowCost = prefs.getBool(_keyAllowBelowCost) ?? false;
+  }
+
+  /// Returns the device's current private IPv4 addresses (e.g. Wi-Fi LAN interfaces).
+  Future<List<String>> getLocalIpv4Addresses() async {
+    final ips = <String>[];
+    try {
+      final interfaces = await NetworkInterface.list(
+        type: InternetAddressType.IPv4,
+        includeLoopback: false,
+      );
+      for (final iface in interfaces) {
+        for (final addr in iface.addresses) {
+          final ip = addr.address.trim();
+          if (_isPrivateLanIp(ip) && !ips.contains(ip)) {
+            ips.add(ip);
+          }
+        }
+      }
+    } catch (_) {}
+    return ips;
+  }
+
+  Future<bool> _quickHealthPing(String baseUrl, {Duration timeout = const Duration(milliseconds: 1300)}) async {
+    final clean = _normalizeBaseUrl(baseUrl);
+    if (clean.isEmpty) return false;
+    try {
+      final res = await _http
+          .get(Uri.parse('$clean/healthz'), headers: _headers(withAuth: false))
+          .timeout(timeout);
+      return res.statusCode >= 200 && res.statusCode < 300;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Fast batched TCP + HTTP `/healthz` scanner on the current local Wi-Fi subnet(s).
+  Future<List<DiscoveredLanServer>> discoverLanServers({
+    int? port,
+    void Function(String status)? onProgress,
+  }) async {
+    final targetPort = port ?? _extractPort(_lanUrl, fallback: 3000);
+    final localIps = await getLocalIpv4Addresses();
+    final subnets = <String>[];
+    for (final ip in localIps) {
+      final sub = _subnetOfIp(ip);
+      if (sub != null && !subnets.contains(sub)) subnets.add(sub);
+    }
+    if (subnets.isEmpty) {
+      onProgress?.call('لا توجد شبكة Wi-Fi محلية متصلة حالياً');
+      return [];
+    }
+
+    _currentSubnet = subnets.first;
+    final found = <DiscoveredLanServer>[];
+
+    for (final subnet in subnets) {
+      onProgress?.call('جاري فحص الشبكة المحلية $subnet.x على المنفذ $targetPort...');
+      final openHosts = <String>[];
+
+      // Check remembered subnet host & configured LAN host first for instant hit
+      final priorityIps = <String>[];
+      final remembered = _subnetLanMap[subnet];
+      if (remembered != null) {
+        try {
+          final host = Uri.parse(remembered).host;
+          if (host.startsWith('$subnet.')) priorityIps.add(host);
+        } catch (_) {}
+      }
+      try {
+        final cfgHost = Uri.parse(_normalizeBaseUrl(_lanUrl)).host;
+        if (cfgHost.startsWith('$subnet.') && !priorityIps.contains(cfgHost)) {
+          priorityIps.add(cfgHost);
+        }
+      } catch (_) {}
+
+      final allCandidates = <String>[
+        ...priorityIps,
+        for (int i = 1; i <= 254; i++)
+          if (!localIps.contains('$subnet.$i') && !priorityIps.contains('$subnet.$i')) '$subnet.$i',
+      ];
+
+      // Batched fast TCP socket check (36 concurrent, 260ms timeout -> ~1.8s full /24 scan)
+      const batchSize = 36;
+      for (int start = 0; start < allCandidates.length; start += batchSize) {
+        final end = (start + batchSize > allCandidates.length) ? allCandidates.length : start + batchSize;
+        final batch = allCandidates.sublist(start, end);
+        await Future.wait(batch.map((host) async {
+          try {
+            final sock = await Socket.connect(host, targetPort, timeout: const Duration(milliseconds: 260));
+            sock.destroy();
+            openHosts.add(host);
+          } catch (_) {}
+        }));
+        // If we already found a verified host in priority batch, verify immediately
+        if (start == 0 && openHosts.isNotEmpty) {
+          for (final h in List<String>.from(openHosts)) {
+            final url = 'http://$h:$targetPort';
+            final sw = Stopwatch()..start();
+            if (await _quickHealthPing(url, timeout: const Duration(milliseconds: 900))) {
+              sw.stop();
+              found.add(DiscoveredLanServer(url: url, latencyMs: sw.elapsedMilliseconds, subnet: subnet));
+            }
+          }
+          if (found.isNotEmpty) break;
+        }
+      }
+
+      if (found.isEmpty && openHosts.isNotEmpty) {
+        onProgress?.call('تم العثور على ${openHosts.length} جهاز مفتوح، جاري التحقق من خادم النظام...');
+        await Future.wait(openHosts.map((host) async {
+          final url = 'http://$host:$targetPort';
+          final sw = Stopwatch()..start();
+          if (await _quickHealthPing(url, timeout: const Duration(milliseconds: 1200))) {
+            sw.stop();
+            found.add(DiscoveredLanServer(url: url, latencyMs: sw.elapsedMilliseconds, subnet: subnet));
+          }
+        }));
+      }
+    }
+
+    found.sort((a, b) => a.latencyMs.compareTo(b.latencyMs));
+    if (found.isNotEmpty) {
+      final best = found.first;
+      await _rememberSubnetLan(best.subnet, best.url);
+    }
+    return found;
+  }
+
+  Future<void> _rememberSubnetLan(String subnet, String url) async {
+    final clean = _normalizeBaseUrl(url);
+    _lanUrl = clean;
+    _subnetLanMap[subnet] = clean;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_keyLanUrl, _lanUrl);
+      await prefs.setString(_keySubnetLanMap, jsonEncode(_subnetLanMap));
+    } catch (_) {}
+  }
+
+  /// Automatically resolves the fastest reachable route:
+  /// - In `auto` mode: checks LAN (saved for current subnet -> configured LAN -> optional subnet scan),
+  ///   otherwise switches seamlessly to Cloudflare Tunnel, or `offline` if neither is reachable.
+  Future<ActiveRouteState> resolveBestConnection({
+    bool allowSubnetScan = true,
+    bool silent = true,
+  }) async {
+    if (_resolvingRoute) return _activeRoute;
+    _resolvingRoute = true;
+    if (!silent) notifyListeners();
+
+    try {
+      final localIps = await getLocalIpv4Addresses();
+      _currentSubnet = localIps.isNotEmpty ? _subnetOfIp(localIps.first) : null;
+
+      if (_connectionMode == ConnectionMode.tunnel) {
+        final ok = await _quickHealthPing(_tunnelUrl, timeout: const Duration(seconds: 4));
+        _setActiveRoute(ok ? ActiveRouteState.tunnel : ActiveRouteState.offline);
+        return _activeRoute;
+      }
+
+      if (_connectionMode == ConnectionMode.lan) {
+        if (await _quickHealthPing(_lanUrl, timeout: const Duration(milliseconds: 1500))) {
+          _setActiveRoute(ActiveRouteState.lan);
+          return _activeRoute;
+        }
+        if (_currentSubnet != null && _subnetLanMap.containsKey(_currentSubnet)) {
+          final mapped = _subnetLanMap[_currentSubnet!]!;
+          if (mapped != _lanUrl && await _quickHealthPing(mapped, timeout: const Duration(milliseconds: 1500))) {
+            _lanUrl = mapped;
+            _setActiveRoute(ActiveRouteState.lan);
+            return _activeRoute;
+          }
+        }
+        if (allowSubnetScan && _currentSubnet != null) {
+          final discovered = await discoverLanServers();
+          if (discovered.isNotEmpty) {
+            _setActiveRoute(ActiveRouteState.lan);
+            return _activeRoute;
+          }
+        }
+        _setActiveRoute(ActiveRouteState.offline);
+        return _activeRoute;
+      }
+
+      // ---- ConnectionMode.auto ----
+      // 1. If connected to a private Wi-Fi subnet, try LAN candidates first
+      if (_currentSubnet != null) {
+        final candidates = <String>[];
+        final mapped = _subnetLanMap[_currentSubnet!];
+        if (mapped != null && mapped.isNotEmpty) candidates.add(mapped);
+        final normLan = _normalizeBaseUrl(_lanUrl);
+        if (normLan.isNotEmpty && !candidates.contains(normLan)) candidates.add(normLan);
+
+        for (final cand in candidates) {
+          if (await _quickHealthPing(cand, timeout: const Duration(milliseconds: 1200))) {
+            await _rememberSubnetLan(_currentSubnet!, cand);
+            _setActiveRoute(ActiveRouteState.lan);
+            return _activeRoute;
+          }
+        }
+
+        // If on Wi-Fi and configured LAN didn't respond (e.g. IP or router changed), scan subnet
+        if (allowSubnetScan) {
+          final discovered = await discoverLanServers();
+          if (discovered.isNotEmpty) {
+            _setActiveRoute(ActiveRouteState.lan);
+            return _activeRoute;
+          }
+        }
+      }
+
+      // 2. Fallback to Cloudflare Tunnel
+      if (await _quickHealthPing(_tunnelUrl, timeout: const Duration(seconds: 4))) {
+        _setActiveRoute(ActiveRouteState.tunnel);
+        return _activeRoute;
+      }
+
+      _setActiveRoute(ActiveRouteState.offline);
+      return _activeRoute;
+    } finally {
+      _resolvingRoute = false;
+      notifyListeners();
+    }
+  }
+
+  void _setActiveRoute(ActiveRouteState next) {
+    if (_activeRoute != next) {
+      _activeRoute = next;
+      notifyListeners();
+    }
   }
 
   /// Fetches shop identity (name, phone, address, footer) from GET /settings and caches locally.
@@ -121,6 +454,8 @@ class ApiClient {
       await prefs.setString(_keyInvoiceFooter, footer);
       allowNegativeStock = map['allow_negative_stock'] == '1' || map['allow_negative_stock'] == true || map['allow_negative_stock'] == 1;
       allowBelowCost = map['allow_below_cost'] == '1' || map['allow_below_cost'] == true || map['allow_below_cost'] == 1;
+      await prefs.setBool(_keyAllowNegStock, allowNegativeStock);
+      await prefs.setBool(_keyAllowBelowCost, allowBelowCost);
       _shopSettingsLoaded = true;
     } catch (_) {}
   }
@@ -128,15 +463,30 @@ class ApiClient {
   Future<void> saveServerConfig({
     required String tunnelUrl,
     required String lanUrl,
-    required bool useLan,
+    bool? useLan,
+    ConnectionMode? mode,
   }) async {
     final prefs = await SharedPreferences.getInstance();
     _tunnelUrl = _normalizeBaseUrl(tunnelUrl);
     _lanUrl = _normalizeBaseUrl(lanUrl);
-    _useLan = useLan;
+    if (mode != null) {
+      _connectionMode = mode;
+    } else if (useLan != null) {
+      _connectionMode = useLan ? ConnectionMode.lan : ConnectionMode.tunnel;
+    }
+    if (_connectionMode == ConnectionMode.lan) {
+      _activeRoute = ActiveRouteState.lan;
+    } else if (_connectionMode == ConnectionMode.tunnel) {
+      _activeRoute = ActiveRouteState.tunnel;
+    }
     await prefs.setString(_keyTunnelUrl, _tunnelUrl);
     await prefs.setString(_keyLanUrl, _lanUrl);
-    await prefs.setBool(_keyUseLan, _useLan);
+    await prefs.setString(_keyConnMode, _connectionMode.name);
+    await prefs.setBool(_keyUseLan, _connectionMode == ConnectionMode.lan);
+    notifyListeners();
+    if (_connectionMode == ConnectionMode.auto) {
+      await resolveBestConnection(allowSubnetScan: false, silent: true);
+    }
   }
 
   Future<void> saveSession(String token, Map<String, dynamic> user) async {
@@ -154,12 +504,15 @@ class ApiClient {
     await _secure.delete(key: _keyUserJson);
   }
 
-  // ---- Local + Memory Instant Cache ----
+  // ---- Local + Memory Instant Cache (with timestamps) ----
   Future<void> saveCache(String key, dynamic data) async {
     _memCache[key] = data;
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    _cacheTimestamps[key] = nowMs;
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString('cache_v1_$key', jsonEncode(data));
+      await prefs.setInt('cache_ts_$key', nowMs);
     } catch (_) {}
   }
 
@@ -167,6 +520,8 @@ class ApiClient {
     if (_memCache.containsKey(key)) return _memCache[key];
     try {
       final prefs = await SharedPreferences.getInstance();
+      final ts = prefs.getInt('cache_ts_$key');
+      if (ts != null) _cacheTimestamps[key] = ts;
       final raw = prefs.getString('cache_v1_$key');
       if (raw != null && raw.isNotEmpty) {
         final decoded = jsonDecode(raw);
@@ -175,6 +530,23 @@ class ApiClient {
       }
     } catch (_) {}
     return null;
+  }
+
+  Future<String?> cacheAgeLabel(String key) async {
+    int? ts = _cacheTimestamps[key];
+    if (ts == null) {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        ts = prefs.getInt('cache_ts_$key');
+        if (ts != null) _cacheTimestamps[key] = ts;
+      } catch (_) {}
+    }
+    if (ts == null) return null;
+    final diff = DateTime.now().difference(DateTime.fromMillisecondsSinceEpoch(ts));
+    if (diff.inSeconds < 60) return 'الآن';
+    if (diff.inMinutes < 60) return 'منذ ${diff.inMinutes} دقيقة';
+    if (diff.inHours < 24) return 'منذ ${diff.inHours} ساعة';
+    return 'منذ ${diff.inDays} يوم';
   }
 
   List<Map<String, dynamic>>? getMemoryCacheList(String key) {
@@ -198,8 +570,8 @@ class ApiClient {
     return h;
   }
 
-  Uri _buildUri(String path, [Map<String, dynamic>? query]) {
-    final base = activeBaseUrl;
+  Uri _buildUri(String path, [Map<String, dynamic>? query, String? overrideBase]) {
+    final base = overrideBase != null ? _normalizeBaseUrl(overrideBase) : activeBaseUrl;
     if (base.isEmpty) {
       throw ApiException(0, 'يرجى إدخال رابط قناة Cloudflare في إعدادات الاتصال أولاً');
     }
@@ -246,6 +618,11 @@ class ApiClient {
     return user;
   }
 
+  void _markOnlineFromBase(String baseUsed) {
+    final isLanBase = baseUsed == _normalizeBaseUrl(_lanUrl);
+    _setActiveRoute(isLanBase ? ActiveRouteState.lan : ActiveRouteState.tunnel);
+  }
+
   Future<dynamic> get(
     String path, {
     Map<String, dynamic>? query,
@@ -253,36 +630,64 @@ class ApiClient {
     Duration timeout = const Duration(seconds: 40),
     int retries = 2,
   }) async {
-    final uri = _buildUri(path, query);
+    String currentBase = activeBaseUrl;
+    bool switchedToTunnel = false;
     Object? lastErr;
+
     for (int attempt = 0; attempt <= retries; attempt++) {
+      final uri = _buildUri(path, query, currentBase);
       try {
-        final res = await _http.get(uri, headers: _headers(withAuth: withAuth)).timeout(timeout);
+        final effectiveTimeout = (currentBase == _normalizeBaseUrl(_lanUrl) && _connectionMode == ConnectionMode.auto)
+            ? const Duration(seconds: 5)
+            : timeout;
+        final res = await _http.get(uri, headers: _headers(withAuth: withAuth)).timeout(effectiveTimeout);
         if ((res.statusCode == 502 || res.statusCode == 503 || res.statusCode == 504) && attempt < retries) {
           await Future.delayed(Duration(milliseconds: 600 * (attempt + 1)));
           continue;
         }
+        _markOnlineFromBase(currentBase);
         return _handleResponse(res);
       } on TimeoutException catch (e) {
         lastErr = e;
+        if (!switchedToTunnel && _connectionMode == ConnectionMode.auto && currentBase == _normalizeBaseUrl(_lanUrl)) {
+          switchedToTunnel = true;
+          currentBase = _normalizeBaseUrl(_tunnelUrl);
+          _setActiveRoute(ActiveRouteState.tunnel);
+          continue;
+        }
         if (attempt < retries) {
           await Future.delayed(Duration(milliseconds: 600 * (attempt + 1)));
           continue;
         }
+        _setActiveRoute(ActiveRouteState.offline);
         throw ApiException(408, 'انتهت مهلة الطلب، تحقق من سرعة الاتصال');
       } on SocketException catch (e) {
         lastErr = e;
+        if (!switchedToTunnel && _connectionMode == ConnectionMode.auto && currentBase == _normalizeBaseUrl(_lanUrl)) {
+          switchedToTunnel = true;
+          currentBase = _normalizeBaseUrl(_tunnelUrl);
+          _setActiveRoute(ActiveRouteState.tunnel);
+          continue;
+        }
         if (attempt < retries) {
           await Future.delayed(Duration(milliseconds: 700 * (attempt + 1)));
           continue;
         }
+        _setActiveRoute(ActiveRouteState.offline);
         throw ApiException(0, 'تعذر الاتصال بالخادم، تحقق من الإنترنت أو قناة Cloudflare');
       } on http.ClientException catch (e) {
         lastErr = e;
+        if (!switchedToTunnel && _connectionMode == ConnectionMode.auto && currentBase == _normalizeBaseUrl(_lanUrl)) {
+          switchedToTunnel = true;
+          currentBase = _normalizeBaseUrl(_tunnelUrl);
+          _setActiveRoute(ActiveRouteState.tunnel);
+          continue;
+        }
         if (attempt < retries) {
           await Future.delayed(Duration(milliseconds: 700 * (attempt + 1)));
           continue;
         }
+        _setActiveRoute(ActiveRouteState.offline);
         throw ApiException(0, 'انقطع الاتصال بالخادم أثناء التحميل، أعد المحاولة');
       } catch (e) {
         if (e is ApiException) rethrow;
@@ -291,6 +696,7 @@ class ApiClient {
           await Future.delayed(Duration(milliseconds: 600 * (attempt + 1)));
           continue;
         }
+        _setActiveRoute(ActiveRouteState.offline);
         throw ApiException(0, 'خطأ في الاتصال بالخادم: $lastErr');
       }
     }
@@ -348,14 +754,12 @@ class ApiClient {
       final firstList = extractList(firstRes);
       addChunk(firstList);
 
-      // Extract total count if the backend returns pagination metadata
       int? totalFromServer;
       if (firstRes is Map) {
         final rawTotal = firstRes['total'] ?? firstRes['total_count'] ?? (firstRes['pagination'] is Map ? firstRes['pagination']['total'] : null);
         if (rawTotal != null) totalFromServer = int.tryParse(rawTotal.toString());
       }
 
-      // Done if backend returned fewer than limit and not capped below totalFromServer
       final serverCapped = totalFromServer != null && merged.length < totalFromServer;
       if (!serverCapped && firstList.length < bulkLimit) {
         onUpdate(List<Map<String, dynamic>>.from(merged), true, false);
@@ -365,7 +769,6 @@ class ApiClient {
         return merged;
       }
 
-      // Otherwise, paginate with the EXACT page size the server returned so zero rows are skipped
       final pageSize = firstList.isNotEmpty ? firstList.length : 500;
       onUpdate(List<Map<String, dynamic>>.from(merged), false, false);
 
@@ -383,7 +786,7 @@ class ApiClient {
           final chunk = extractList(res);
           if (chunk.isEmpty) break;
           final added = addChunk(chunk);
-          if (added == 0) break; // Backend ignored `page`; avoid infinite duplicate loop
+          if (added == 0) break;
           final reachedTotal = totalFromServer != null && merged.length >= totalFromServer;
           final done = reachedTotal || chunk.length < pageSize;
           onUpdate(List<Map<String, dynamic>>.from(merged), done, false);
@@ -417,33 +820,66 @@ class ApiClient {
   }
 
   Future<dynamic> post(String path, Map<String, dynamic> body, {bool withAuth = true}) async {
-    final uri = _buildUri(path);
-    try {
-      final res = await _http
-          .post(uri, headers: _headers(withAuth: withAuth), body: jsonEncode(body))
-          .timeout(const Duration(seconds: 35));
-      return _handleResponse(res);
-    } on TimeoutException {
-      throw ApiException(408, 'انتهت مهلة الإرسال، تحقق قبل إعادة المحاولة');
-    } catch (e) {
-      if (e is ApiException) rethrow;
-      throw ApiException(0, 'خطأ في الاتصال بالخادم: $e');
+    String currentBase = activeBaseUrl;
+    for (int attempt = 0; attempt < 2; attempt++) {
+      final uri = _buildUri(path, null, currentBase);
+      try {
+        final res = await _http
+            .post(uri, headers: _headers(withAuth: withAuth), body: jsonEncode(body))
+            .timeout(const Duration(seconds: 35));
+        _markOnlineFromBase(currentBase);
+        return _handleResponse(res);
+      } on SocketException catch (e) {
+        // Safe to failover LAN -> Tunnel ONLY on SocketException (connection refused / host unreachable, 0 bytes processed)
+        if (attempt == 0 && _connectionMode == ConnectionMode.auto && currentBase == _normalizeBaseUrl(_lanUrl)) {
+          currentBase = _normalizeBaseUrl(_tunnelUrl);
+          _setActiveRoute(ActiveRouteState.tunnel);
+          continue;
+        }
+        _setActiveRoute(ActiveRouteState.offline);
+        throw ApiException(0, 'تعذر الاتصال بالخادم: $e');
+      } on TimeoutException {
+        // Never auto-retry writes on TimeoutException to prevent duplicate commits if LAN already processed the request
+        _setActiveRoute(ActiveRouteState.offline);
+        throw ApiException(408, 'انتهت مهلة الإرسال، تحقق قبل إعادة المحاولة');
+      } catch (e) {
+        if (e is ApiException) rethrow;
+        _setActiveRoute(ActiveRouteState.offline);
+        throw ApiException(0, 'خطأ في الاتصال بالخادم: $e');
+      }
     }
+    throw ApiException(0, 'تعذر الاتصال بالخادم');
   }
 
   Future<dynamic> put(String path, Map<String, dynamic> body) async {
-    final uri = _buildUri(path);
-    try {
-      final res = await _http
-          .put(uri, headers: _headers(), body: jsonEncode(body))
-          .timeout(const Duration(seconds: 35));
-      return _handleResponse(res);
-    } on TimeoutException {
-      throw ApiException(408, 'انتهت مهلة التحديث');
-    } catch (e) {
-      if (e is ApiException) rethrow;
-      throw ApiException(0, 'خطأ في الاتصال بالخادم: $e');
+    String currentBase = activeBaseUrl;
+    for (int attempt = 0; attempt < 2; attempt++) {
+      final uri = _buildUri(path, null, currentBase);
+      try {
+        final res = await _http
+            .put(uri, headers: _headers(), body: jsonEncode(body))
+            .timeout(const Duration(seconds: 35));
+        _markOnlineFromBase(currentBase);
+        return _handleResponse(res);
+      } on SocketException catch (e) {
+        if (attempt == 0 && _connectionMode == ConnectionMode.auto && currentBase == _normalizeBaseUrl(_lanUrl)) {
+          currentBase = _normalizeBaseUrl(_tunnelUrl);
+          _setActiveRoute(ActiveRouteState.tunnel);
+          continue;
+        }
+        _setActiveRoute(ActiveRouteState.offline);
+        throw ApiException(0, 'تعذر الاتصال بالخادم: $e');
+      } on TimeoutException {
+        // Never auto-retry writes on TimeoutException to prevent duplicate updates
+        _setActiveRoute(ActiveRouteState.offline);
+        throw ApiException(408, 'انتهت مهلة التحديث');
+      } catch (e) {
+        if (e is ApiException) rethrow;
+        _setActiveRoute(ActiveRouteState.offline);
+        throw ApiException(0, 'خطأ في الاتصال بالخادم: $e');
+      }
     }
+    throw ApiException(0, 'تعذر الاتصال بالخادم');
   }
 
   dynamic _handleResponse(http.Response res) {

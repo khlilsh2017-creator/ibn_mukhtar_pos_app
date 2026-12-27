@@ -127,7 +127,7 @@ class _HomeScreenState extends State<HomeScreen> {
         shiftTxt = 'وردية #${sh['id'] ?? ''} مفتوحة';
       }
 
-      String syncTxt = ApiClient.instance.useLan ? 'اتصال LAN' : 'قناة Cloudflare';
+      String syncTxt = ApiClient.instance.activeRouteLabel;
       final syncRes = results[6];
       if (syncRes is Map && syncRes['last_sync_at'] != null) {
         syncTxt = 'آخر مزامنة: ${Fmt.dateShort(syncRes['last_sync_at']).split(' ').last}';
@@ -218,9 +218,12 @@ class _HomeScreenState extends State<HomeScreen> {
                                 'أهلاً، $displayName',
                                 style: const TextStyle(color: Colors.white, fontSize: 17, fontWeight: FontWeight.w800),
                               ),
-                              Text(
-                                '${ApiClient.instance.shopName} - ${ApiClient.instance.useLan ? "شبكة محلية" : "سحابي"}',
-                                style: const TextStyle(color: Colors.white70, fontSize: 12),
+                              ListenableBuilder(
+                                listenable: ApiClient.instance,
+                                builder: (_, __) => Text(
+                                  '${ApiClient.instance.shopName} - ${ApiClient.instance.activeRouteLabel}',
+                                  style: const TextStyle(color: Colors.white70, fontSize: 12),
+                                ),
                               ),
                             ],
                           ),

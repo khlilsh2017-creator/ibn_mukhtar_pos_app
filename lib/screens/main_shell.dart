@@ -1,8 +1,10 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import '../core/api_client.dart';
 import '../core/app_theme.dart';
 import '../core/notification_service.dart';
 import '../core/offline_expense_queue.dart';
+import '../core/offline_order_queue.dart';
 import 'add_order_screen.dart';
 import 'cash_wallets_screen.dart';
 import 'drivers_screen.dart';
@@ -21,35 +23,60 @@ class MainShell extends StatefulWidget {
   State<MainShell> createState() => _MainShellState();
 }
 
-class _MainShellState extends State<MainShell> {
+class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
   int _index = 0;
 
   @override
   void initState() {
     super.initState();
-    ApiClient.instance.loadShopSettings().then((_) {
-      if (mounted) setState(() {});
-    });
+    WidgetsBinding.instance.addObserver(this);
+    unawaited(ApiClient.instance.resolveBestConnection(allowSubnetScan: true, silent: true).then((_) {
+      if (!mounted) return;
+      ApiClient.instance.loadShopSettings().then((_) {
+        if (mounted) setState(() {});
+      });
+    }));
     NotificationService.instance.startPolling();
     OfflineExpenseQueue.instance.startAutoSync();
+    OfflineOrderQueue.instance.startAutoSync();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      unawaited(ApiClient.instance.resolveBestConnection(allowSubnetScan: true, silent: true).then((_) {
+        if (OfflineOrderQueue.instance.hasPending) {
+          unawaited(OfflineOrderQueue.instance.syncAll());
+        }
+        if (OfflineExpenseQueue.instance.hasPending) {
+          unawaited(OfflineExpenseQueue.instance.syncAll());
+        }
+      }));
+    }
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     NotificationService.instance.stopPolling();
     OfflineExpenseQueue.instance.stopAutoSync();
+    OfflineOrderQueue.instance.stopAutoSync();
     super.dispose();
   }
 
   Future<void> _logout() async {
-    final pending = OfflineExpenseQueue.instance.pendingCount;
-    if (pending > 0 && mounted) {
+    final pendingExp = OfflineExpenseQueue.instance.pendingCount;
+    final pendingOrd = OfflineOrderQueue.instance.pendingCount;
+    if ((pendingExp > 0 || pendingOrd > 0) && mounted) {
+      final parts = <String>[];
+      if (pendingOrd > 0) parts.add('$pendingOrd طلبات إنترنت');
+      if (pendingExp > 0) parts.add('$pendingExp مصروفات');
       final choice = await showDialog<String>(
         context: context,
         builder: (ctx) => AlertDialog(
-          title: const Text('تنبيه: مصروفات غير متزامنة'),
-          content: Text('لديك $pending مصروفات محفوظة محلياً ولم تُرفع للخادم بعد. يُنصح بمزامنتها قبل تسجيل الخروج.'),
+          title: const Text('تنبيه: بيانات غير متزامنة'),
+          content: Text('لديك ${parts.join(' و ')} محفوظة محلياً ولم تُرفع للخادم بعد. يُنصح بمزامنتها قبل تسجيل الخروج.'),
           actions: [
             TextButton(onPressed: () => Navigator.pop(ctx, 'cancel'), child: const Text('تراجع')),
             OutlinedButton(
@@ -65,14 +92,16 @@ class _MainShellState extends State<MainShell> {
         ),
       );
       if (choice == 'sync') {
-        await OfflineExpenseQueue.instance.syncAll(includeFailed: true);
-        if (OfflineExpenseQueue.instance.pendingCount > 0) return;
+        if (pendingOrd > 0) await OfflineOrderQueue.instance.syncAll(includeFailed: true);
+        if (pendingExp > 0) await OfflineExpenseQueue.instance.syncAll(includeFailed: true);
+        if (OfflineOrderQueue.instance.pendingCount > 0 || OfflineExpenseQueue.instance.pendingCount > 0) return;
       } else if (choice != 'force') {
         return;
       }
     }
     NotificationService.instance.stopPolling();
     OfflineExpenseQueue.instance.stopAutoSync();
+    OfflineOrderQueue.instance.stopAutoSync();
     await ApiClient.instance.logout();
     if (!mounted) return;
     Navigator.of(context).pushReplacement(MaterialPageRoute(builder: (_) => const LoginScreen()));
@@ -173,15 +202,18 @@ class _MainShellState extends State<MainShell> {
                       ],
                     ),
                     const SizedBox(height: 10),
-                    Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                      decoration: BoxDecoration(
-                        color: Colors.white.withOpacity(0.18),
-                        borderRadius: BorderRadius.circular(20),
-                      ),
-                      child: Text(
-                        api.useLan ? 'متصل عبر الشبكة المحلية (LAN)' : 'متصل عبر النفق السحابي',
-                        style: const TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.w600),
+                    ListenableBuilder(
+                      listenable: api,
+                      builder: (_, __) => Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                        decoration: BoxDecoration(
+                          color: Colors.white.withOpacity(0.18),
+                          borderRadius: BorderRadius.circular(20),
+                        ),
+                        child: Text(
+                          '${api.activeRouteLabel}${api.connectionMode == ConnectionMode.auto ? ' • تلقائي' : ''}',
+                          style: const TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.w600),
+                        ),
                       ),
                     ),
                   ],

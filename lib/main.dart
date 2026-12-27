@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/material.dart';
@@ -6,6 +7,7 @@ import 'core/api_client.dart';
 import 'core/app_theme.dart';
 import 'core/notification_service.dart';
 import 'core/offline_expense_queue.dart';
+import 'core/offline_order_queue.dart';
 import 'screens/login_screen.dart';
 import 'screens/main_shell.dart';
 
@@ -19,6 +21,9 @@ Future<void> main() async {
   await ApiClient.instance.init();
   await NotificationService.instance.init();
   await OfflineExpenseQueue.instance.init();
+  await OfflineOrderQueue.instance.init();
+  // Auto-resolve LAN vs Cloudflare Tunnel in background without delaying launch
+  unawaited(ApiClient.instance.resolveBestConnection(allowSubnetScan: true, silent: true));
   runApp(const IbnMukhtarPosApp());
 }
 
