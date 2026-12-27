@@ -26,6 +26,7 @@ class _OrdersScreenState extends State<OrdersScreen> {
   static const _statusOptions = [
     ('', 'الكل'),
     ('جديد', 'جديد'),
+    ('pending', 'قيد الانتظار'),
     ('مُسند لمندوب', 'مُسند'),
     ('قيد التوصيل', 'قيد التوصيل'),
     ('تم التوصيل', 'تم التوصيل'),
@@ -74,6 +75,9 @@ class _OrdersScreenState extends State<OrdersScreen> {
   Color _statusColor(String st) {
     switch (st) {
       case 'جديد':
+      case 'pending':
+      case 'قيد الانتظار':
+      case 'معلق':
         return AppTheme.primary;
       case 'مُسند لمندوب':
         return AppTheme.purple;
@@ -117,7 +121,8 @@ class _OrdersScreenState extends State<OrdersScreen> {
   Future<void> _openOrderSheet(Map<String, dynamic> order) async {
     final id = Fmt.toInt(order['id']);
     final status = (order['status'] ?? '').toString().trim();
-    int? selectedDriver = order['assigned_driver_id'] != null ? Fmt.toInt(order['assigned_driver_id']) : null;
+    final rawDrv = order['assigned_driver_id'] ?? order['driver_id'];
+    int? selectedDriver = rawDrv != null ? Fmt.toInt(rawDrv) : null;
     Map<String, dynamic> fullOrder = Map<String, dynamic>.from(order);
     List<Map<String, dynamic>> orderItems = [];
     List<Map<String, dynamic>> statusLog = [];
@@ -154,7 +159,11 @@ class _OrdersScreenState extends State<OrdersScreen> {
             ensureOrderDetails(setSheetState, ctx);
           }
 
-          final isOperational = ['جديد', 'مُسند لمندوب', 'قيد التوصيل'].contains(status);
+          final stLower = status.toLowerCase();
+          final hasNoDriver = selectedDriver == null || (fullOrder['driver_name'] ?? '').toString().trim().isEmpty;
+          final isFinalized = ['تم التوصيل', 'تم التسليم', 'ملغي', 'فشل التوصيل', 'فشل التسليم', 'delivered', 'cancelled', 'canceled', 'failed', 'completed'].contains(stLower) ||
+              ['تم التوصيل', 'تم التسليم', 'ملغي', 'فشل التوصيل', 'فشل التسليم'].contains(status);
+          final isOperational = !isFinalized;
           final phone = (order['customer_phone'] ?? '').toString();
           final total = Fmt.toDouble(order['total_amount']);
           final paid = Fmt.toDouble(order['paid_amount']);
@@ -304,9 +313,39 @@ class _OrdersScreenState extends State<OrdersScreen> {
                       ),
                     ],
                   ),
+                  if (isOperational) ...[
+                    const SizedBox(height: 8),
+                    SizedBox(
+                      width: double.infinity,
+                      child: ElevatedButton.icon(
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: AppTheme.primary,
+                          foregroundColor: Colors.white,
+                          padding: const EdgeInsets.symmetric(vertical: 11),
+                        ),
+                        icon: const Icon(Icons.edit_note, size: 20),
+                        label: const Text('تعديل الطلب (فتح في شاشة إنشاء الطلب)', style: TextStyle(fontWeight: FontWeight.w800)),
+                        onPressed: () async {
+                          Navigator.pop(ctx);
+                          final updated = await Navigator.of(context).push<bool>(
+                            MaterialPageRoute(
+                              builder: (_) => AddOrderScreen(initialEditOrderId: id),
+                            ),
+                          );
+                          if (updated == true && mounted) _loadOrders();
+                        },
+                      ),
+                    ),
+                  ],
                   const Divider(height: 22),
                   if (isOperational) ...[
-                    const Text('إسناد / تغيير المندوب:', style: TextStyle(fontWeight: FontWeight.w700)),
+                    Text(
+                      hasNoDriver ? 'إسناد مندوب للطلب (لا يوجد مندوب حالياً):' : 'إسناد / تغيير المندوب:',
+                      style: TextStyle(
+                        fontWeight: FontWeight.w800,
+                        color: hasNoDriver ? AppTheme.warning : null,
+                      ),
+                    ),
                     const SizedBox(height: 8),
                     Row(
                       children: [

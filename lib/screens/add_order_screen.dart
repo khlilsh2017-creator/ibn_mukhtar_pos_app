@@ -113,12 +113,14 @@ class AddOrderScreen extends StatefulWidget {
   final bool embedded;
   final VoidCallback? onOpenDrawer;
   final VoidCallback? onOrderCreated;
+  final int? initialEditOrderId;
 
   const AddOrderScreen({
     super.key,
     this.embedded = false,
     this.onOpenDrawer,
     this.onOrderCreated,
+    this.initialEditOrderId,
   });
 
   @override
@@ -288,7 +290,10 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
       } catch (_) {}
     }
 
-    loadMeta();
+    await loadMeta();
+    if (widget.initialEditOrderId != null && _editingOrderId == null) {
+      await _loadOrderForEdit(widget.initialEditOrderId!);
+    }
     await _loadProducts();
   }
 
@@ -1565,9 +1570,16 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
     final searchCtrl = TextEditingController();
     List<Map<String, dynamic>> orders = [];
     bool loading = true;
+    bool fetchStarted = false;
+    String? errorMsg;
 
-    Future<void> fetchOrders(StateSetter setSheetState) async {
-      setSheetState(() => loading = true);
+    Future<void> fetchOrders(BuildContext sheetCtx, StateSetter setSheetState) async {
+      if (sheetCtx.mounted) {
+        setSheetState(() {
+          loading = true;
+          errorMsg = null;
+        });
+      }
       try {
         final q = searchCtrl.text.trim();
         final res = await ApiClient.instance.get('/online-orders', query: {
@@ -1575,9 +1587,13 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
           'limit': 25,
           if (q.isNotEmpty) 'search': q,
         });
-        orders = ApiClient.extractList(res, ['orders', 'data', 'rows']);
-      } catch (_) {}
-      if (mounted) setSheetState(() => loading = false);
+        orders = ApiClient.extractList(res, ['orders', 'data', 'rows', 'items']);
+      } catch (e) {
+        errorMsg = e.toString();
+      }
+      if (sheetCtx.mounted) {
+        setSheetState(() => loading = false);
+      }
     }
 
     await showModalBottomSheet(
@@ -1586,8 +1602,9 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
       shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(22))),
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setSheetState) {
-          if (loading && orders.isEmpty) {
-            Future.microtask(() => fetchOrders(setSheetState));
+          if (!fetchStarted) {
+            fetchStarted = true;
+            Future.microtask(() => fetchOrders(ctx, setSheetState));
           }
           return DraggableScrollableSheet(
             expand: false,
@@ -1603,7 +1620,7 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                       const SizedBox(width: 8),
                       const Text('آخر فواتير وطلبات الإنترنت', style: TextStyle(fontWeight: FontWeight.w900, fontSize: 16)),
                       const Spacer(),
-                      IconButton(icon: const Icon(Icons.refresh), onPressed: () => fetchOrders(setSheetState)),
+                      IconButton(icon: const Icon(Icons.refresh), onPressed: () => fetchOrders(ctx, setSheetState)),
                       IconButton(icon: const Icon(Icons.close), onPressed: () => Navigator.pop(ctx)),
                     ],
                   ),
@@ -1613,7 +1630,7 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                       Expanded(
                         child: TextField(
                           controller: searchCtrl,
-                          onSubmitted: (_) => fetchOrders(setSheetState),
+                          onSubmitted: (_) => fetchOrders(ctx, setSheetState),
                           decoration: const InputDecoration(
                             hintText: 'بحث برقم الطلب أو اسم العميل أو الهاتف...',
                             prefixIcon: Icon(Icons.search),
@@ -1623,7 +1640,7 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                       ),
                       const SizedBox(width: 6),
                       ElevatedButton(
-                        onPressed: () => fetchOrders(setSheetState),
+                        onPressed: () => fetchOrders(ctx, setSheetState),
                         child: const Text('بحث'),
                       ),
                     ],
@@ -1632,8 +1649,26 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                   Expanded(
                     child: loading
                         ? const Center(child: CircularProgressIndicator())
-                        : orders.isEmpty
-                            ? const Center(child: Text('لا توجد طلبات مطابقة', style: TextStyle(color: Colors.grey)))
+                        : errorMsg != null
+                            ? Center(
+                                child: Padding(
+                                  padding: const EdgeInsets.all(16),
+                                  child: Column(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Text('تعذر تحميل الفواتير: $errorMsg', textAlign: TextAlign.center, style: const TextStyle(color: AppTheme.danger)),
+                                      const SizedBox(height: 10),
+                                      ElevatedButton.icon(
+                                        icon: const Icon(Icons.refresh),
+                                        label: const Text('إعادة المحاولة'),
+                                        onPressed: () => fetchOrders(ctx, setSheetState),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              )
+                            : orders.isEmpty
+                                ? const Center(child: Text('لا توجد طلبات مطابقة', style: TextStyle(color: Colors.grey)))
                             : ListView.separated(
                                 controller: scrollCtrl,
                                 itemCount: orders.length,
@@ -1642,7 +1677,7 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                                   final o = orders[i];
                                   final oid = Fmt.toInt(o['id']);
                                   final status = (o['status'] ?? 'جديد').toString();
-                                  final blockedEdit = ['تم التسليم', 'تم التوصيل', 'فشل التسليم', 'ملغي'].contains(status);
+                                  final blockedEdit = ['تم التسليم', 'تم التوصيل', 'فشل التسليم', 'فشل التوصيل', 'ملغي', 'delivered', 'cancelled', 'canceled', 'failed', 'completed'].contains(status.toLowerCase()) || ['تم التسليم', 'تم التوصيل', 'فشل التسليم', 'فشل التوصيل', 'ملغي'].contains(status);
                                   return Card(
                                     child: Padding(
                                       padding: const EdgeInsets.all(10),
@@ -1702,7 +1737,7 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                                                 OutlinedButton.icon(
                                                   icon: const Icon(Icons.delivery_dining, size: 16),
                                                   label: const Text('إسناد', style: TextStyle(fontSize: 12)),
-                                                  onPressed: () => _assignDriverQuick(oid, () => fetchOrders(setSheetState)),
+                                                  onPressed: () => _assignDriverQuick(oid, () => fetchOrders(ctx, setSheetState)),
                                                 ),
                                               ],
                                             ],
@@ -1725,10 +1760,12 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
 
   Future<void> _printExistingOrderById(int orderId) async {
     try {
-      final res = await ApiClient.instance.get('/online-orders/$orderId');
+      final res = await ApiClient.instance.get('/online-orders/$orderId', query: {'no_filter': 1});
       final ord = (res is Map && res['order'] is Map) ? Map<String, dynamic>.from(res['order']) : Map<String, dynamic>.from(res as Map);
-      final items = (ord['items'] is List) ? (ord['items'] as List).whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList() : <Map<String, dynamic>>[];
-      final bytes = await PdfInvoiceService.buildInvoicePdf(
+      final items = ApiClient.extractList(ord['items'] ?? res, ['items', 'order_items', 'data']);
+      final split = PdfInvoiceService.splitOrderAndDriverNotes((ord['notes'] ?? '').toString(), null);
+      final ordCurrId = ord['currency_id'] != null ? Fmt.toInt(ord['currency_id']) : null;
+      await _printOrderPdfConverted(
         title: 'فاتورة طلب إنترنت',
         refNumber: '#$orderId',
         date: Fmt.dateShort(ord['order_date'] ?? ord['created_at']),
@@ -1737,18 +1774,19 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
         customerAddress: '${ord['governorate'] ?? ''} - ${ord['customer_address'] ?? ''}',
         paymentMethod: (ord['payment_method'] ?? '').toString(),
         deliveryType: (ord['delivery_type'] ?? '').toString(),
+        deliveryFeePayment: (ord['delivery_fee_payment'] ?? '').toString(),
         driverName: (ord['driver_name'] ?? '').toString(),
         status: (ord['status'] ?? '').toString(),
-        items: items,
-        subtotal: Fmt.toDouble(ord['subtotal'] ?? ord['total_amount']),
-        discount: Fmt.toDouble(ord['discount']),
-        deliveryFee: Fmt.toDouble(ord['delivery_fee']),
-        total: Fmt.toDouble(ord['total_amount']),
-        paid: Fmt.toDouble(ord['paid_amount'] ?? ord['prepaid_wallet_amount']),
-        notes: (ord['notes'] ?? '').toString(),
-        isOnlineOrder: true,
+        rawItemsBase: items,
+        grossSubtotalBase: Fmt.toDouble(ord['subtotal'] ?? ord['total_amount']),
+        orderDiscountBase: Fmt.toDouble(ord['discount_amount'] ?? ord['discount']),
+        deliveryFeeBase: Fmt.toDouble(ord['delivery_fee']),
+        totalBase: Fmt.toDouble(ord['total_amount']),
+        paidBase: Fmt.toDouble(ord['paid_amount'] ?? ord['prepaid_wallet_amount']),
+        notes: split['order'],
+        driverNotes: split['driver'],
+        currencyId: ordCurrId,
       );
-      await PdfInvoiceService.printPdf(bytes, 'order_$orderId');
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('فشل طباعة الطلب: $e'), backgroundColor: AppTheme.danger));
@@ -1807,51 +1845,103 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
 
   Future<void> _loadOrderForEdit(int orderId) async {
     try {
-      final res = await ApiClient.instance.get('/online-orders/$orderId');
+      final res = await ApiClient.instance.get('/online-orders/$orderId', query: {'no_filter': 1});
       final ord = (res is Map && res['order'] is Map) ? Map<String, dynamic>.from(res['order']) : Map<String, dynamic>.from(res as Map);
       final split = PdfInvoiceService.splitOrderAndDriverNotes((ord['notes'] ?? '').toString(), null);
-      final rawItems = (ord['items'] is List) ? (ord['items'] as List) : [];
+      final rawItems = ApiClient.extractList(ord['items'] ?? res, ['items', 'order_items', 'data']);
+
+      // Parse extra phones without losing any secondary phone numbers
+      final mainPh = _normalizeYemeniPhone((ord['customer_phone'] ?? '').toString());
+      final extraPhones = <String>[];
+      final rawPhones = ord['customer_phones'];
+      List<dynamic> phoneList = [];
+      if (rawPhones is List) {
+        phoneList = rawPhones;
+      } else if (rawPhones is String && rawPhones.trim().startsWith('[')) {
+        try {
+          final parsed = jsonDecode(rawPhones);
+          if (parsed is List) phoneList = parsed;
+        } catch (_) {}
+      }
+      for (final p in phoneList) {
+        final np = _normalizeYemeniPhone(p.toString());
+        if (np.length == 9 && np != mainPh && !extraPhones.contains(np)) {
+          extraPhones.add(np);
+        }
+      }
+
+      // Restore currency & exchange rate first so fee/discount/mixed display accurately
+      final ordCurrId = ord['currency_id'] != null ? Fmt.toInt(ord['currency_id']) : _currencyId;
+      final cInfo = _currencyInfoById(ordCurrId);
+      final rate = (cInfo['rate'] as double) > 0 ? (cInfo['rate'] as double) : 1.0;
+
+      // Restore payment method, wallet ID, prepaid & remaining amounts
+      final pmRaw = (ord['payment_method'] ?? 'عند الاستلام').toString();
+      String pmNorm = 'عند الاستلام';
+      if (pmRaw.contains('مختلط') || pmRaw.toLowerCase().contains('mixed')) {
+        pmNorm = 'مدفوع مسبقاً (مختلط)';
+      } else if (pmRaw.contains('مسبق') || pmRaw.contains('محفظة') || pmRaw.toLowerCase().contains('wallet') || pmRaw.toLowerCase().contains('prepaid')) {
+        pmNorm = 'مدفوع مسبقاً (محفظة)';
+      }
+      final rawWalletId = ord['prepaid_wallet_id'] ?? ord['wallet_id'];
+      final rawPrepaidWal = Fmt.toDouble(ord['prepaid_wallet_amount'] ?? ord['paid_amount']);
+      final rawPrepaidCash = Fmt.toDouble(ord['prepaid_cash_amount']);
 
       _resetForm(showToast: false);
       setState(() {
         _editingOrderId = orderId;
         _editingOrderStatus = (ord['status'] ?? 'جديد').toString();
+        _currencyId = ordCurrId;
         _customer = _SelectedCustomer(
           id: ord['customer_id'] != null ? Fmt.toInt(ord['customer_id']) : null,
-          mainPhone: _normalizeYemeniPhone((ord['customer_phone'] ?? '').toString()),
+          mainPhone: mainPh,
+          extraPhones: extraPhones,
           name: (ord['customer_name'] ?? 'عميل عام').toString(),
           governorate: (ord['governorate'] ?? 'صنعاء').toString(),
           address: (ord['customer_address'] ?? '').toString(),
           deliveryType: (ord['delivery_type'] ?? 'داخل صنعاء').toString(),
         );
         for (final it in rawItems) {
-          if (it is Map) {
-            final pid = Fmt.toInt(it['product_id']);
-            final prod = _products.where((p) => Fmt.toInt(p['id']) == pid).toList();
-            _items.add(_OrderLine(
-              productId: pid,
-              name: (it['product_name'] ?? it['name'] ?? 'صنف').toString(),
-              unitPrice: Fmt.toDouble(it['unit_price'] ?? it['price']),
-              cost: prod.isNotEmpty ? Fmt.toDouble(prod.first['cost']) : 0,
-              quantity: Fmt.toDouble(it['quantity'], 1),
-              discount: Fmt.toDouble(it['discount']),
-              note: (it['note'] ?? it['notes'] ?? '').toString(),
-            ));
-          }
+          final pid = Fmt.toInt(it['product_id']);
+          final prod = _products.where((p) => Fmt.toInt(p['id']) == pid).toList();
+          _items.add(_OrderLine(
+            productId: pid,
+            name: (it['product_name'] ?? it['name'] ?? 'صنف').toString(),
+            unitPrice: Fmt.toDouble(it['unit_price'] ?? it['price']),
+            cost: prod.isNotEmpty
+                ? Fmt.toDouble(prod.first['cost_price'] ?? prod.first['cost'])
+                : Fmt.toDouble(it['cost_price'] ?? it['cost']),
+            quantity: Fmt.toDouble(it['quantity'], 1),
+            discount: Fmt.toDouble(it['discount']),
+            note: (it['note'] ?? it['notes'] ?? '').toString(),
+          ));
         }
-        _deliveryFeeCtrl.text = Fmt.qty(Fmt.toDouble(ord['delivery_fee']));
+        final delFeeBase = Fmt.toDouble(ord['delivery_fee']);
+        _deliveryFeeCtrl.text = Fmt.qty(delFeeBase / rate);
         _deliveryFeePayment = (ord['delivery_fee_payment'] ?? 'مع الطلب').toString();
-        _discountCtrl.text = Fmt.qty(Fmt.toDouble(ord['discount']));
+
         _orderDiscountType = (ord['discount_type'] ?? 'fixed').toString();
-        final pm = (ord['payment_method'] ?? 'عند الاستلام').toString();
-        if (pm.contains('مختلط') || pm.toLowerCase().contains('mixed')) {
-          _paymentMethod = 'مدفوع مسبقاً (مختلط)';
-        } else if (pm.contains('مسبق') || pm.contains('محفظة')) {
-          _paymentMethod = 'مدفوع مسبقاً (محفظة)';
-        } else {
-          _paymentMethod = 'عند الاستلام';
+        final rawDisc = Fmt.toDouble(ord['discount'] ?? ord['discount_amount']);
+        _discountCtrl.text = _orderDiscountType == 'percentage'
+            ? Fmt.qty(rawDisc)
+            : Fmt.qty(Fmt.toDouble(ord['discount_amount'] ?? rawDisc) / rate);
+
+        _paymentMethod = pmNorm;
+        if (rawWalletId != null) {
+          _walletId = Fmt.toInt(rawWalletId);
         }
-        _driverId = ord['assigned_driver_id'] != null ? Fmt.toInt(ord['assigned_driver_id']) : null;
+        if (pmNorm == 'مدفوع مسبقاً (مختلط)') {
+          _prepaidWalletCtrl.text = rawPrepaidWal > 0 ? rawPrepaidWal.toStringAsFixed(2) : '0';
+          _remainingCashCtrl.text = rawPrepaidCash > 0 ? rawPrepaidCash.toStringAsFixed(2) : '0';
+          if (rawPrepaidCash <= 0 && rawPrepaidWal > 0) {
+            _recalcMixedFromWallet();
+          }
+        } else if (pmNorm == 'مدفوع مسبقاً (محفظة)' && rawPrepaidWal > 0) {
+          _prepaidWalletCtrl.text = rawPrepaidWal.toStringAsFixed(2);
+        }
+
+        final drvRaw = ord['assigned_driver_id'] ?? ord['driver_id'];
+        _driverId = drvRaw != null ? Fmt.toInt(drvRaw) : null;
         _notesCtrl.text = split['order'] ?? '';
         _driverNotesCtrl.text = split['driver'] ?? '';
       });
@@ -2269,10 +2359,14 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
             ElevatedButton(
               onPressed: () {
                 Navigator.pop(dCtx);
+                if (!widget.embedded && widget.initialEditOrderId != null) {
+                  Navigator.of(context).pop(true);
+                  return;
+                }
                 _resetForm(showToast: false);
                 if (widget.onOrderCreated != null) widget.onOrderCreated!();
               },
-              child: const Text('عرض الطلبات'),
+              child: Text(!widget.embedded && widget.initialEditOrderId != null ? 'العودة للطلبات' : 'عرض الطلبات'),
             ),
             TextButton(
               onPressed: () {

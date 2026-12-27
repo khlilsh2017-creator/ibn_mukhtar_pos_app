@@ -1,7 +1,7 @@
 name: ibn_mukhtar_pos_app
 description: تطبيق إدارة لمسات منزلية الأصلي للنظام المحاسبي ونقاط البيع عبر Cloudflare Tunnel مع إشعارات Firebase FCM الفورية.
 publish_to: 'none'
-version: 3.7.6+17
+version: 3.7.8+19
 
 environment:
   sdk: '>=3.3.0 <4.0.0'
