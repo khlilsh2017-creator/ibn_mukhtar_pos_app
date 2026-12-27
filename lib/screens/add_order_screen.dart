@@ -2693,6 +2693,7 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
           exchangeRate: _orderRate,
           notes: _notesCtrl.text.trim(),
           driverNotes: _driverNotesCtrl.text.trim(),
+          orderImages: List<String>.from(_orderImages),
           grossSubtotalBase: _grossSubtotalBase,
           orderDiscountBase: _orderDiscountBase,
           deliveryFeeBase: _deliveryFeeBase,
@@ -2766,6 +2767,7 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
             exchangeRate: _orderRate,
             notes: _notesCtrl.text.trim(),
             driverNotes: _driverNotesCtrl.text.trim(),
+            orderImages: List<String>.from(_orderImages),
             grossSubtotalBase: _grossSubtotalBase,
             orderDiscountBase: _orderDiscountBase,
             deliveryFeeBase: _deliveryFeeBase,
@@ -3065,7 +3067,7 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
       _driverNotesCtrl.text = item.driverNotes;
       _orderImages
         ..clear()
-        ..addAll(_parseOrderImagesList(item.payload['order_images']));
+        ..addAll(item.orderImages);
     });
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(content: Text('تم تحميل الطلب المحلي للتعديل'), backgroundColor: AppTheme.warning),

@@ -27,6 +27,7 @@ class OfflineOrderItem {
   double exchangeRate;
   String notes;
   String driverNotes;
+  List<String> orderImages;
   double grossSubtotalBase;
   double orderDiscountBase;
   double deliveryFeeBase;
@@ -57,6 +58,7 @@ class OfflineOrderItem {
     this.exchangeRate = 1.0,
     this.notes = '',
     this.driverNotes = '',
+    this.orderImages = const [],
     required this.grossSubtotalBase,
     required this.orderDiscountBase,
     required this.deliveryFeeBase,
@@ -91,6 +93,7 @@ class OfflineOrderItem {
         'exchangeRate': exchangeRate,
         'notes': notes,
         'driverNotes': driverNotes,
+        'orderImages': orderImages,
         'grossSubtotalBase': grossSubtotalBase,
         'orderDiscountBase': orderDiscountBase,
         'deliveryFeeBase': deliveryFeeBase,
@@ -126,6 +129,7 @@ class OfflineOrderItem {
       exchangeRate: Fmt.toDouble(m['exchangeRate'], 1.0) > 0 ? Fmt.toDouble(m['exchangeRate'], 1.0) : 1.0,
       notes: (m['notes'] ?? '').toString(),
       driverNotes: (m['driverNotes'] ?? '').toString(),
+      orderImages: (m['orderImages'] is List) ? (m['orderImages'] as List).map((e) => e.toString()).where((s) => s.isNotEmpty).toList() : const [],
       grossSubtotalBase: Fmt.toDouble(m['grossSubtotalBase']),
       orderDiscountBase: Fmt.toDouble(m['orderDiscountBase']),
       deliveryFeeBase: Fmt.toDouble(m['deliveryFeeBase']),
@@ -199,6 +203,7 @@ class OfflineOrderItem {
       if (driverId != null) 'driver_id': driverId,
       'client_request_id': clientRequestId,
       'items': itemsPayload,
+      if (orderImages.isNotEmpty) 'order_images': orderImages,
     };
   }
 }
@@ -324,6 +329,7 @@ class OfflineOrderQueue extends ChangeNotifier {
     double exchangeRate = 1.0,
     String notes = '',
     String driverNotes = '',
+    List<String> orderImages = const [],
     required double grossSubtotalBase,
     required double orderDiscountBase,
     required double deliveryFeeBase,
@@ -361,6 +367,7 @@ class OfflineOrderQueue extends ChangeNotifier {
       exchangeRate: exchangeRate,
       notes: notes,
       driverNotes: driverNotes,
+      orderImages: List<String>.from(orderImages),
       grossSubtotalBase: grossSubtotalBase,
       orderDiscountBase: orderDiscountBase,
       deliveryFeeBase: deliveryFeeBase,
@@ -395,6 +402,7 @@ class OfflineOrderQueue extends ChangeNotifier {
     double exchangeRate = 1.0,
     String notes = '',
     String driverNotes = '',
+    List<String> orderImages = const [],
     required double grossSubtotalBase,
     required double orderDiscountBase,
     required double deliveryFeeBase,
@@ -422,6 +430,7 @@ class OfflineOrderQueue extends ChangeNotifier {
     item.exchangeRate = exchangeRate;
     item.notes = notes;
     item.driverNotes = driverNotes;
+    item.orderImages = List<String>.from(orderImages);
     item.grossSubtotalBase = grossSubtotalBase;
     item.orderDiscountBase = orderDiscountBase;
     item.deliveryFeeBase = deliveryFeeBase;
