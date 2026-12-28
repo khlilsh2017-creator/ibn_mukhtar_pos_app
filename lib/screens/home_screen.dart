@@ -39,6 +39,7 @@ class _HomeScreenState extends State<HomeScreen> {
   int _activeOnlineOrders = 0;
   int _newOnlineOrders = 0;
   int _shortagesCount = 0;
+  List<Map<String, dynamic>> _shortageGroups = [];
   String _shiftLabel = 'غير محددة';
   String _syncLabel = 'متصل';
 
@@ -79,10 +80,28 @@ class _HomeScreenState extends State<HomeScreen> {
       double cashTotal = 0;
       final cashRes = results[1];
       if (cashRes is Map) {
-        cashTotal = Fmt.toDouble(cashRes['total_base'] ?? cashRes['totalBase'] ?? cashRes['balance']);
-        if (cashTotal == 0 && cashRes['balances'] is List) {
-          for (final b in cashRes['balances']) {
-            cashTotal += Fmt.toDouble(b['balance_base'] ?? b['balance_base_book'] ?? b['balance_base_current'] ?? b['balance']);
+        cashTotal = Fmt.toDouble(
+          cashRes['total_cash_base'] ??
+              cashRes['totalCashBase'] ??
+              cashRes['total_base'] ??
+              cashRes['totalBase'] ??
+              cashRes['balance'],
+        );
+        if (cashTotal == 0) {
+          final rawBals = cashRes['cash_balances'] ?? cashRes['balances'];
+          final Iterable<dynamic> balEntries = rawBals is Map
+              ? rawBals.values
+              : (rawBals is List ? rawBals : const []);
+          for (final b in balEntries) {
+            if (b is Map) {
+              cashTotal += Fmt.toDouble(
+                b['balance_base'] ??
+                    b['balance_base_book'] ??
+                    b['balance_base_current'] ??
+                    b['amount'] ??
+                    b['balance'],
+              );
+            }
           }
         }
       }
@@ -134,15 +153,23 @@ class _HomeScreenState extends State<HomeScreen> {
       }
 
       int shortCount = 0;
+      final List<Map<String, dynamic>> shortGroups = [];
       final shortRes = results[7];
       if (shortRes is Map) {
-        shortCount = Fmt.toInt(shortRes['total_items'] ?? shortRes['count']);
-        if (shortCount == 0 && shortRes['suppliers'] is List) {
-          for (final sup in shortRes['suppliers']) {
-            if (sup is Map && sup['items'] is List) {
-              shortCount += (sup['items'] as List).length;
+        final rawGroups = shortRes['groups'] ?? shortRes['suppliers'];
+        if (rawGroups is List) {
+          for (final g in rawGroups) {
+            if (g is Map) {
+              final gm = Map<String, dynamic>.from(g);
+              shortGroups.add(gm);
+              if (gm['items'] is List) {
+                shortCount += (gm['items'] as List).length;
+              }
             }
           }
+        }
+        if (shortCount == 0) {
+          shortCount = Fmt.toInt(shortRes['total_items'] ?? shortRes['count']);
         }
       }
 
@@ -158,6 +185,7 @@ class _HomeScreenState extends State<HomeScreen> {
         _shiftLabel = shiftTxt;
         _syncLabel = syncTxt;
         _shortagesCount = shortCount;
+        _shortageGroups = shortGroups;
         _loading = false;
       });
     } catch (e) {
@@ -342,7 +370,7 @@ class _HomeScreenState extends State<HomeScreen> {
                         _kpiCard('مصروفات اليوم', Fmt.money(_todayExpensesTotal), 'المصروفات النشطة',
                             Icons.receipt_long_outlined, AppTheme.danger, () => widget.onNavigateTab(3)),
                         _kpiCard('النواقص والتنبيهات', '$_shortagesCount صنف', 'أصناف تحت الحد',
-                            Icons.warning_amber_rounded, AppTheme.accent, () => NotificationsSheet.open(context)),
+                            Icons.warning_amber_rounded, AppTheme.accent, _openShortagesSheet),
                       ],
                     ),
                     const SizedBox(height: 16),
@@ -408,6 +436,107 @@ class _HomeScreenState extends State<HomeScreen> {
                   ],
                 ]),
               ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _openShortagesSheet() {
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(22))),
+      builder: (ctx) => DraggableScrollableSheet(
+        expand: false,
+        initialChildSize: 0.78,
+        maxChildSize: 0.94,
+        builder: (_, scrollCtrl) => Column(
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 14, 16, 10),
+              child: Row(
+                children: [
+                  const Icon(Icons.warning_amber_rounded, color: AppTheme.accent),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      'النواقص والأصناف تحت الحد ($_shortagesCount صنف)',
+                      style: const TextStyle(fontSize: 15.5, fontWeight: FontWeight.w900),
+                    ),
+                  ),
+                  IconButton(icon: const Icon(Icons.close), onPressed: () => Navigator.pop(ctx)),
+                ],
+              ),
+            ),
+            const Divider(height: 1),
+            Expanded(
+              child: _shortageGroups.isEmpty
+                  ? Center(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(Icons.check_circle_outline, size: 52, color: AppTheme.success.withOpacity(0.7)),
+                          const SizedBox(height: 8),
+                          const Text('لا توجد نواقص حالياً — جميع الأصناف فوق الحد', style: TextStyle(color: Colors.grey)),
+                        ],
+                      ),
+                    )
+                  : ListView.builder(
+                      controller: scrollCtrl,
+                      padding: const EdgeInsets.all(12),
+                      itemCount: _shortageGroups.length,
+                      itemBuilder: (_, gi) {
+                        final grp = _shortageGroups[gi];
+                        final supName = (grp['supplier_name'] ?? 'بدون مورد محدد').toString();
+                        final items = (grp['items'] is List) ? (grp['items'] as List) : const [];
+                        return Card(
+                          margin: const EdgeInsets.only(bottom: 10),
+                          child: ExpansionTile(
+                            initiallyExpanded: gi == 0,
+                            leading: CircleAvatar(
+                              backgroundColor: AppTheme.accent.withOpacity(0.14),
+                              child: const Icon(Icons.inventory_2_outlined, color: AppTheme.accent, size: 18),
+                            ),
+                            title: Text(supName, style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 14)),
+                            subtitle: Text('${items.length} صنف ناقص', style: const TextStyle(fontSize: 12, color: Colors.grey)),
+                            children: items.whereType<Map>().map((it) {
+                              final stock = Fmt.toDouble(it['stock_quantity']);
+                              final minSt = Fmt.toDouble(it['effective_min_stock']);
+                              final sugg = Fmt.toDouble(it['suggested_qty']);
+                              final isOut = stock <= 0;
+                              return ListTile(
+                                dense: true,
+                                title: Text(
+                                  (it['name'] ?? '').toString(),
+                                  style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13),
+                                ),
+                                subtitle: Text(
+                                  'المتوفر: ${Fmt.qty(stock)}  •  الحد الأدنى: ${Fmt.qty(minSt)}  •  المقترح للطلب: ${Fmt.qty(sugg)}',
+                                  style: const TextStyle(fontSize: 11.5),
+                                ),
+                                trailing: Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                                  decoration: BoxDecoration(
+                                    color: (isOut ? AppTheme.danger : AppTheme.warning).withOpacity(0.14),
+                                    borderRadius: BorderRadius.circular(10),
+                                  ),
+                                  child: Text(
+                                    isOut ? 'نافد' : 'منخفض',
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w800,
+                                      color: isOut ? AppTheme.danger : AppTheme.warning,
+                                    ),
+                                  ),
+                                ),
+                              );
+                            }).toList(),
+                          ),
+                        );
+                      },
+                    ),
             ),
           ],
         ),

@@ -4,6 +4,7 @@ import '../core/api_client.dart';
 import '../core/app_theme.dart';
 import '../core/formatters.dart';
 import '../core/pdf_invoice_service.dart';
+import '../widgets/quick_toast.dart';
 import '../widgets/notifications_sheet.dart';
 import 'add_order_screen.dart';
 import 'drivers_screen.dart';
@@ -309,12 +310,7 @@ class _OrdersScreenState extends State<OrdersScreen> {
                             );
                             await PdfInvoiceService.savePdfToDevice(bytes, 'order_$id');
                             if (context.mounted) {
-                              ScaffoldMessenger.of(context).showSnackBar(
-                                const SnackBar(
-                                  content: Text('تم حفظ ملف PDF في التنزيلات (Download/LamasatInvoices)'),
-                                  backgroundColor: AppTheme.success,
-                                ),
-                              );
+                              QuickToast.show(context, 'تم حفظ الفاتورة كملف PDF في الملفات');
                             }
                           },
                         ),
@@ -347,12 +343,7 @@ class _OrdersScreenState extends State<OrdersScreen> {
                             );
                             await PdfInvoiceService.saveAndShareAsImage(bytes, 'order_$id');
                             if (context.mounted) {
-                              ScaffoldMessenger.of(context).showSnackBar(
-                                const SnackBar(
-                                  content: Text('تم حفظ صورة الفاتورة في معرض الصور (LamasatInvoices)'),
-                                  backgroundColor: AppTheme.success,
-                                ),
-                              );
+                              QuickToast.show(context, 'تم حفظ الفاتورة كصورة في المعرض');
                             }
                           },
                         ),

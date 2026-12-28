@@ -178,7 +178,21 @@ class _NotificationsSheetState extends State<NotificationsSheet> {
                           itemBuilder: (_, i) {
                             final n = list[i];
                             final color = _colorFor(n);
-                            return Card(
+                            return Dismissible(
+                              key: ValueKey('notif_${n.id}_$i'),
+                              direction: DismissDirection.endToStart,
+                              background: Container(
+                                alignment: Alignment.centerLeft,
+                                padding: const EdgeInsets.symmetric(horizontal: 20),
+                                margin: const EdgeInsets.symmetric(vertical: 4),
+                                decoration: BoxDecoration(
+                                  color: AppTheme.danger,
+                                  borderRadius: BorderRadius.circular(12),
+                                ),
+                                child: const Icon(Icons.delete_outline, color: Colors.white),
+                              ),
+                              onDismissed: (_) => svc.dismissOne(n.id),
+                              child: Card(
                               color: n.isRead ? null : color.withOpacity(0.06),
                               child: ListTile(
                                 onTap: () => svc.markRead(n.id),
@@ -220,6 +234,7 @@ class _NotificationsSheetState extends State<NotificationsSheet> {
                                   ],
                                 ),
                               ),
+                            ),
                             );
                           },
                         ),

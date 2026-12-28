@@ -376,7 +376,6 @@ class PdfInvoiceService {
     final resolvedSubtotal = subtotal ?? subTotal ?? 0.0;
     final resolvedTotal = total ?? grandTotal ?? 0.0;
     final resolvedPaid = paid ?? paidAmount;
-    final resolvedLog = activityLog ?? statusLog;
     final resolvedIsOnline = isOnlineOrder || title.contains('إنترنت') || title.contains('طلب');
     final currLabel = cleanText(currency);
     await _ensureAssets();
@@ -703,29 +702,6 @@ class PdfInvoiceService {
                 ],
               ),
             ),
-          ],
-
-          // Activity / Status History
-          if (resolvedLog != null && resolvedLog.isNotEmpty) ...[
-            pw.SizedBox(height: 12),
-            pw.Text('سجل الحركات والحالات:', style: pw.TextStyle(fontSize: 10, fontWeight: pw.FontWeight.bold)),
-            pw.SizedBox(height: 4),
-            ...resolvedLog.take(10).map((ev) {
-              final st = translateTerm((ev['status'] ?? ev['action'] ?? ev['type'] ?? '').toString());
-              final by = cleanText(ev['changed_by'] ?? ev['user_name'] ?? ev['username'] ?? '');
-              final dt = cleanText(ev['created_at'] ?? ev['date'] ?? '');
-              final nt = cleanText(ev['note'] ?? ev['notes'] ?? '');
-              final parts = <String>[
-                if (st.isNotEmpty) st,
-                if (by.isNotEmpty) 'بواسطة: $by',
-                if (dt.isNotEmpty) dt,
-                if (nt.isNotEmpty) nt,
-              ];
-              return pw.Padding(
-                padding: const pw.EdgeInsets.only(bottom: 2),
-                child: pw.Text('- ${parts.join(' - ')}', style: pw.TextStyle(fontSize: 8.5, color: PdfColor.fromHex('#475569'))),
-              );
-            }),
           ],
 
           pw.SizedBox(height: 16),

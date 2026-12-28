@@ -3,6 +3,7 @@ import '../core/api_client.dart';
 import '../core/app_theme.dart';
 import '../core/formatters.dart';
 import '../core/pdf_invoice_service.dart';
+import '../widgets/quick_toast.dart';
 import '../widgets/barcode_scanner_sheet.dart';
 import '../widgets/notifications_sheet.dart';
 
@@ -590,12 +591,7 @@ class _SaleScreenState extends State<SaleScreen> with SingleTickerProviderStateM
                 );
                 await PdfInvoiceService.savePdfToDevice(bytes, 'invoice_$invNo');
                 if (mounted) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(
-                      content: Text('تم حفظ ملف PDF في التنزيلات (Download/LamasatInvoices)'),
-                      backgroundColor: AppTheme.success,
-                    ),
-                  );
+                  QuickToast.show(context, 'تم حفظ الفاتورة كملف PDF في الملفات');
                 }
               },
             ),
@@ -617,12 +613,7 @@ class _SaleScreenState extends State<SaleScreen> with SingleTickerProviderStateM
                 );
                 await PdfInvoiceService.saveAndShareAsImage(bytes, 'invoice_$invNo');
                 if (mounted) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(
-                      content: Text('تم حفظ صورة الفاتورة في معرض الصور (LamasatInvoices)'),
-                      backgroundColor: AppTheme.success,
-                    ),
-                  );
+                  QuickToast.show(context, 'تم حفظ الفاتورة كصورة في المعرض');
                 }
               },
             ),
@@ -1441,12 +1432,7 @@ class _SaleScreenState extends State<SaleScreen> with SingleTickerProviderStateM
                                               Navigator.pop(bCtx);
                                               await PdfInvoiceService.savePdfToDevice(bytes, 'invoice_$invKey');
                                               if (mounted) {
-                                                ScaffoldMessenger.of(context).showSnackBar(
-                                                  const SnackBar(
-                                                    content: Text('تم حفظ ملف PDF في التنزيلات (Download/LamasatInvoices)'),
-                                                    backgroundColor: AppTheme.success,
-                                                  ),
-                                                );
+                                                QuickToast.show(context, 'تم حفظ الفاتورة كملف PDF في الملفات');
                                               }
                                             },
                                           ),

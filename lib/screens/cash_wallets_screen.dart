@@ -49,16 +49,42 @@ class _CashWalletsScreenState extends State<CashWalletsScreen> with SingleTicker
         api.get('/currencies').catchError((_) => []),
       ]);
       final cashMap = res[0];
-      final cashBals = (cashMap is Map && cashMap['balances'] is List)
-          ? (cashMap['balances'] as List).whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList()
-          : <Map<String, dynamic>>[];
+      final List<Map<String, dynamic>> cashBals = [];
+      if (cashMap is Map) {
+        final rawBals = cashMap['cash_balances'] ?? cashMap['balances'];
+        if (rawBals is Map) {
+          rawBals.forEach((k, v) {
+            if (v is Map) {
+              final m = Map<String, dynamic>.from(v);
+              m['currency_id'] ??= k;
+              cashBals.add(m);
+            }
+          });
+        } else if (rawBals is List) {
+          for (final e in rawBals) {
+            if (e is Map) cashBals.add(Map<String, dynamic>.from(e));
+          }
+        }
+      }
 
       double cTotal = (cashMap is Map)
-          ? Fmt.toDouble(cashMap['total_base'] ?? cashMap['totalBase'])
+          ? Fmt.toDouble(
+              cashMap['total_cash_base'] ??
+                  cashMap['totalCashBase'] ??
+                  cashMap['total_base'] ??
+                  cashMap['totalBase'] ??
+                  cashMap['balance'],
+            )
           : 0.0;
       if (cTotal == 0 && cashBals.isNotEmpty) {
         for (final b in cashBals) {
-          cTotal += Fmt.toDouble(b['balance_base'] ?? b['balance_base_book'] ?? b['balance_base_current'] ?? b['balance']);
+          cTotal += Fmt.toDouble(
+            b['balance_base'] ??
+                b['balance_base_book'] ??
+                b['balance_base_current'] ??
+                b['amount'] ??
+                b['balance'],
+          );
         }
       }
 
@@ -392,7 +418,7 @@ class _CashWalletsScreenState extends State<CashWalletsScreen> with SingleTicker
             const Card(child: ListTile(title: Text('لا توجد أرصدة نقدية')))
           else
             ..._cashBalances.map((b) {
-              final bal = Fmt.toDouble(b['balance']);
+              final bal = Fmt.toDouble(b['amount'] ?? b['balance']);
               final balBase = Fmt.toDouble(b['balance_base'] ?? b['balance_base_current']);
               final code = (b['code'] ?? b['currency_name'] ?? '').toString();
               return Card(

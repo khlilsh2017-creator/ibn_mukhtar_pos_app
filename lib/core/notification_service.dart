@@ -3,6 +3,7 @@ import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'api_client.dart';
 
 @pragma('vm:entry-point')
@@ -54,8 +55,11 @@ class NotificationService extends ChangeNotifier {
   static const String _channelName = 'تنبيهات إدارة لمسات منزلية';
   static const String _channelDesc = 'إشعارات الطلبات الجديدة والنواقص وتحديثات النظام المحاسبي';
 
+  static const String _kDismissedIdsKey = 'pos_dismissed_notif_ids';
   final FlutterLocalNotificationsPlugin _plugin = FlutterLocalNotificationsPlugin();
   final Set<String> _shownLocalIds = {};
+  final Set<String> _dismissedIds = {};
+  bool _dismissedLoaded = false;
   List<AppNotification> _items = [];
   Timer? _timer;
   bool _initialized = false;
@@ -172,15 +176,38 @@ class NotificationService extends ChangeNotifier {
     _timer = null;
   }
 
+  Future<void> _ensureDismissedLoaded() async {
+    if (_dismissedLoaded) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final saved = prefs.getStringList(_kDismissedIdsKey) ?? const [];
+      _dismissedIds.addAll(saved);
+    } catch (_) {}
+    _dismissedLoaded = true;
+  }
+
+  Future<void> _persistDismissedIds() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final list = _dismissedIds.toList();
+      final trimmed = list.length > 500 ? list.sublist(list.length - 500) : list;
+      await prefs.setStringList(_kDismissedIdsKey, trimmed);
+    } catch (_) {}
+  }
+
   Future<void> refresh({bool silent = false}) async {
     if (!ApiClient.instance.isLoggedIn) return;
+    await _ensureDismissedLoaded();
     if (!silent) {
       _loading = true;
       notifyListeners();
     }
     try {
       final res = await ApiClient.instance.get('/api/notifications/feed');
-      final list = ApiClient.extractList(res).map(AppNotification.fromMap).toList();
+      final list = ApiClient.extractList(res)
+          .map(AppNotification.fromMap)
+          .where((n) => n.id.isEmpty || !_dismissedIds.contains(n.id))
+          .toList();
 
       // Trigger local Android system notifications for brand-new unread items
       for (final n in list) {
@@ -240,11 +267,36 @@ class NotificationService extends ChangeNotifier {
     } catch (_) {}
   }
 
+  Future<void> dismissOne(String id) async {
+    await _ensureDismissedLoaded();
+    if (id.isNotEmpty) {
+      _dismissedIds.add(id);
+      await _persistDismissedIds();
+    }
+    _items.removeWhere((e) => e.id == id);
+    notifyListeners();
+    try {
+      await ApiClient.instance.post('/api/notifications/read', {'id': id});
+    } catch (_) {}
+  }
+
   Future<void> clearAll() async {
+    await _ensureDismissedLoaded();
+    for (final n in _items) {
+      if (n.id.isNotEmpty) _dismissedIds.add(n.id);
+    }
+    await _persistDismissedIds();
     _items = [];
     notifyListeners();
     try {
-      await ApiClient.instance.post('/api/notifications/clear', {});
+      await _plugin.cancelAll();
     } catch (_) {}
+    try {
+      await ApiClient.instance.post('/api/notifications/clear', {});
+    } catch (_) {
+      try {
+        await ApiClient.instance.post('/api/notifications/read', {'all': true});
+      } catch (_) {}
+    }
   }
 }

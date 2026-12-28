@@ -14,6 +14,7 @@ import '../core/offline_order_queue.dart';
 import '../core/pdf_invoice_service.dart';
 import '../widgets/notifications_sheet.dart';
 import '../widgets/image_annotator_dialog.dart';
+import '../widgets/quick_toast.dart';
 import 'server_settings_screen.dart';
 
 class _OrderLine {
@@ -793,24 +794,14 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
     );
     final safeFile = 'order_${refNumber.replaceAll(RegExp(r'[^a-zA-Z0-9_]'), '')}';
     if (asImage) {
-      final saved = await PdfInvoiceService.saveAndShareAsImage(bytes, safeFile, share: share);
+      await PdfInvoiceService.saveAndShareAsImage(bytes, safeFile, share: share);
       if (!share && mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(saved != null ? 'تم حفظ صورة الفاتورة في معرض الصور (LamasatInvoices)' : 'تم حفظ صورة الفاتورة'),
-            backgroundColor: AppTheme.success,
-          ),
-        );
+        QuickToast.show(context, 'تم حفظ الفاتورة كصورة في المعرض');
       }
     } else if (savePdf) {
-      final saved = await PdfInvoiceService.savePdfToDevice(bytes, safeFile);
+      await PdfInvoiceService.savePdfToDevice(bytes, safeFile);
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(saved != null ? 'تم حفظ ملف PDF في التنزيلات (Download/LamasatInvoices)' : 'تم حفظ ملف PDF'),
-            backgroundColor: AppTheme.success,
-          ),
-        );
+        QuickToast.show(context, 'تم حفظ الفاتورة كملف PDF في الملفات');
       }
     } else if (share) {
       await PdfInvoiceService.sharePdf(bytes, '$safeFile.pdf');
@@ -2544,27 +2535,46 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                                             ],
                                           ),
                                           const SizedBox(height: 8),
-                                          Row(
+                                          Wrap(
+                                            spacing: 6,
+                                            runSpacing: 6,
                                             children: [
                                               OutlinedButton.icon(
-                                                icon: const Icon(Icons.print, size: 16),
-                                                label: const Text('طباعة', style: TextStyle(fontSize: 12)),
-                                                onPressed: () => _printExistingOrderById(oid),
+                                                style: OutlinedButton.styleFrom(
+                                                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                                                  foregroundColor: const Color(0xFFE07414),
+                                                ),
+                                                icon: const Icon(Icons.image_outlined, size: 16),
+                                                label: const Text('حفظ كصورة', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700)),
+                                                onPressed: () => _printExistingOrderById(oid, asImage: true),
                                               ),
-                                              const SizedBox(width: 6),
+                                              OutlinedButton.icon(
+                                                style: OutlinedButton.styleFrom(
+                                                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                                                  foregroundColor: const Color(0xFF0F3B7A),
+                                                ),
+                                                icon: const Icon(Icons.picture_as_pdf_outlined, size: 16),
+                                                label: const Text('حفظ PDF', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700)),
+                                                onPressed: () => _printExistingOrderById(oid, savePdf: true),
+                                              ),
                                               if (!blockedEdit) ...[
                                                 ElevatedButton.icon(
+                                                  style: ElevatedButton.styleFrom(
+                                                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                                                  ),
                                                   icon: const Icon(Icons.edit, size: 16),
-                                                  label: const Text('تعديل', style: TextStyle(fontSize: 12)),
+                                                  label: const Text('تعديل', style: TextStyle(fontSize: 11.5)),
                                                   onPressed: () {
                                                     Navigator.pop(ctx);
                                                     _loadOrderForEdit(oid);
                                                   },
                                                 ),
-                                                const SizedBox(width: 6),
                                                 OutlinedButton.icon(
+                                                  style: OutlinedButton.styleFrom(
+                                                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                                                  ),
                                                   icon: const Icon(Icons.delivery_dining, size: 16),
-                                                  label: const Text('إسناد', style: TextStyle(fontSize: 12)),
+                                                  label: const Text('إسناد', style: TextStyle(fontSize: 11.5)),
                                                   onPressed: () => _assignDriverQuick(oid, () => fetchOrders(ctx, setSheetState)),
                                                 ),
                                               ],
@@ -2586,7 +2596,7 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
     );
   }
 
-  Future<void> _printExistingOrderById(int orderId) async {
+  Future<void> _printExistingOrderById(int orderId, {bool asImage = false, bool savePdf = false}) async {
     try {
       final res = await ApiClient.instance.get('/online-orders/$orderId', query: {'no_filter': 1});
       final ord = (res is Map && res['order'] is Map) ? Map<String, dynamic>.from(res['order']) : Map<String, dynamic>.from(res as Map);
@@ -2614,6 +2624,8 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
         notes: split['order'],
         driverNotes: split['driver'],
         currencyId: ordCurrId,
+        asImage: asImage,
+        savePdf: savePdf,
       );
     } catch (e) {
       if (mounted) {
