@@ -2477,7 +2477,7 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
         _items
           ..clear()
           ..addAll(loadedLines);
-        _discountType = 'fixed';
+        _orderDiscountType = 'fixed';
         final infDisc = Fmt.toDouble(ord['inferred_discount']);
         _discountCtrl.text = infDisc > 0 ? infDisc.toStringAsFixed(0) : '';
         _notesCtrl.text = '[طلب متجر #$storeRef]';
