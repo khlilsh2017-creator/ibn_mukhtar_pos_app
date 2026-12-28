@@ -68,6 +68,7 @@ class NotificationService extends ChangeNotifier {
   bool _dismissedLoaded = false;
   List<AppNotification> _items = [];
   Timer? _timer;
+  bool _isPolling = false;
   bool _initialized = false;
   bool _firstFetchDone = false;
   bool _loading = false;
@@ -184,19 +185,32 @@ class NotificationService extends ChangeNotifier {
     }
   }
 
-  void startPolling() {
-    stopPolling();
-    if (!ApiClient.instance.isLoggedIn) return;
-    registerFcmToken();
-    refresh(silent: false);
-    _timer = Timer.periodic(const Duration(seconds: 25), (_) {
-      if (ApiClient.instance.isLoggedIn) {
-        refresh(silent: true);
-      }
+  Duration get _adaptivePollInterval =>
+      ApiClient.instance.activeRoute == ActiveRouteState.lan
+          ? const Duration(seconds: 25)
+          : const Duration(seconds: 50);
+
+  void _scheduleNextPoll() {
+    _timer?.cancel();
+    if (!_isPolling || !ApiClient.instance.isLoggedIn) return;
+    _timer = Timer(_adaptivePollInterval, () async {
+      if (!_isPolling || !ApiClient.instance.isLoggedIn) return;
+      await refresh(silent: true);
+      _scheduleNextPoll();
     });
   }
 
+  void startPolling() {
+    stopPolling();
+    if (!ApiClient.instance.isLoggedIn) return;
+    _isPolling = true;
+    registerFcmToken();
+    refresh(silent: false);
+    _scheduleNextPoll();
+  }
+
   void stopPolling() {
+    _isPolling = false;
     _timer?.cancel();
     _timer = null;
   }

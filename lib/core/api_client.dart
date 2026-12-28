@@ -57,6 +57,9 @@ class ApiClient extends ChangeNotifier {
   final http.Client _http = http.Client();
   final Map<String, dynamic> _memCache = {};
   final Map<String, int> _cacheTimestamps = {};
+  final Map<String, String> _etagCache = {};
+  final Map<String, dynamic> _etagBodyCache = {};
+  static const int _maxEtagEntries = 120;
 
   // Smart Circuit Breaker: avoids 35s hangs when Internet is ON but Server/Tunnel is OFF
   DateTime? _circuitOpenUntil;
@@ -733,6 +736,8 @@ class ApiClient extends ChangeNotifier {
     _token = null;
     _currentUser = null;
     _memCache.clear();
+    _etagCache.clear();
+    _etagBodyCache.clear();
     await _secure.delete(key: _keyToken);
     await _secure.delete(key: _keyUserJson);
   }
@@ -880,7 +885,18 @@ class ApiClient extends ChangeNotifier {
       try {
         final isLanBase = currentBase == _normalizeBaseUrl(_lanUrl);
         final effectiveTimeout = isLanBase ? const Duration(seconds: 16) : timeout;
-        final res = await _http.get(uri, headers: _headers(withAuth: withAuth)).timeout(effectiveTimeout);
+        final reqHeaders = _headers(withAuth: withAuth);
+        final etagKey = uri.toString();
+        final cachedEtag = _etagCache[etagKey];
+        if (cachedEtag != null && cachedEtag.isNotEmpty && _etagBodyCache.containsKey(etagKey)) {
+          reqHeaders['If-None-Match'] = cachedEtag;
+        }
+        final res = await _http.get(uri, headers: reqHeaders).timeout(effectiveTimeout);
+
+        if (res.statusCode == 304 && _etagBodyCache.containsKey(etagKey)) {
+          _resetCircuitBreaker(currentBase);
+          return _etagBodyCache[etagKey];
+        }
 
         if (_isServerDownStatus(res.statusCode)) {
           if (!switchedToTunnel && _connectionMode == ConnectionMode.auto && isLanBase) {
@@ -898,7 +914,18 @@ class ApiClient extends ChangeNotifier {
         }
 
         _resetCircuitBreaker(currentBase);
-        return _handleResponse(res);
+        final parsed = _handleResponse(res);
+        final resEtag = (res.headers['etag'] ?? '').trim();
+        if (resEtag.isNotEmpty) {
+          if (_etagCache.length >= _maxEtagEntries && !_etagCache.containsKey(etagKey)) {
+            final oldest = _etagCache.keys.first;
+            _etagCache.remove(oldest);
+            _etagBodyCache.remove(oldest);
+          }
+          _etagCache[etagKey] = resEtag;
+          _etagBodyCache[etagKey] = parsed;
+        }
+        return parsed;
       } on TimeoutException catch (e) {
         lastErr = e;
         if (!switchedToTunnel && _connectionMode == ConnectionMode.auto && currentBase == _normalizeBaseUrl(_lanUrl)) {
@@ -963,9 +990,10 @@ class ApiClient extends ChangeNotifier {
     await LocalDataStore.instance.init();
     if (!isLoggedIn) return 0;
 
+    final minIntervalSec = _activeRoute == ActiveRouteState.lan ? 20 : 60;
     if (!force && _lastDeltaAttemptAt != null) {
       final elapsed = DateTime.now().difference(_lastDeltaAttemptAt!).inSeconds;
-      if (elapsed < 20 && LocalDataStore.instance.products.isNotEmpty) {
+      if (elapsed < minIntervalSec && LocalDataStore.instance.products.isNotEmpty) {
         return 0;
       }
     }
