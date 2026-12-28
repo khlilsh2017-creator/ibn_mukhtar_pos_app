@@ -8,17 +8,21 @@ import '../core/formatters.dart';
 import '../core/pdf_invoice_service.dart';
 import '../widgets/quick_toast.dart';
 import '../widgets/notifications_sheet.dart';
+import '../widgets/store_inbox_view.dart';
 import 'add_order_screen.dart';
 import 'drivers_screen.dart';
 
 class OrdersScreen extends StatefulWidget {
-  const OrdersScreen({super.key});
+  final int initialTabIndex;
+  const OrdersScreen({super.key, this.initialTabIndex = 0});
 
   @override
   State<OrdersScreen> createState() => _OrdersScreenState();
 }
 
-class _OrdersScreenState extends State<OrdersScreen> {
+class _OrdersScreenState extends State<OrdersScreen> with SingleTickerProviderStateMixin {
+  late final TabController _tabCtrl;
+  int _lastInboxTick = 0;
   final _searchCtrl = TextEditingController();
   bool _loading = true;
   String _statusFilter = '';
@@ -39,11 +43,28 @@ class _OrdersScreenState extends State<OrdersScreen> {
   @override
   void initState() {
     super.initState();
+    _tabCtrl = TabController(length: 2, vsync: this, initialIndex: widget.initialTabIndex.clamp(0, 1));
+    _lastInboxTick = StoreInboxController.instance.openInboxTick;
+    StoreInboxController.instance.addListener(_onStoreInboxSignal);
     _loadOrders();
+    unawaited(StoreInboxController.instance.refreshPendingCount());
+  }
+
+  void _onStoreInboxSignal() {
+    final tick = StoreInboxController.instance.openInboxTick;
+    if (tick != _lastInboxTick) {
+      _lastInboxTick = tick;
+      if (mounted && _tabCtrl.index != 1) {
+        _tabCtrl.animateTo(1);
+      }
+    }
+    if (mounted) setState(() {});
   }
 
   @override
   void dispose() {
+    StoreInboxController.instance.removeListener(_onStoreInboxSignal);
+    _tabCtrl.dispose();
     _searchCtrl.dispose();
     super.dispose();
   }
@@ -554,9 +575,47 @@ class _OrdersScreenState extends State<OrdersScreen> {
       appBar: AppBar(
         title: const Text('إدارة طلبات الإنترنت'),
         actions: [
-          IconButton(icon: const Icon(Icons.refresh), onPressed: _loadOrders),
+          IconButton(
+            icon: const Icon(Icons.refresh),
+            onPressed: () {
+              _loadOrders();
+              StoreInboxController.instance.refreshPendingCount();
+            },
+          ),
           const NotificationBellButton(),
         ],
+        bottom: TabBar(
+          controller: _tabCtrl,
+          indicatorColor: Colors.white,
+          labelColor: Colors.white,
+          unselectedLabelColor: Colors.white70,
+          tabs: [
+            Tab(text: 'الطلبات (${_orders.length})'),
+            Tab(
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Text('🛍️ وارد المتجر', style: TextStyle(fontWeight: FontWeight.w800)),
+                  if (StoreInboxController.instance.pendingCount > 0) ...[
+                    const SizedBox(width: 6),
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFEA580C),
+                        borderRadius: BorderRadius.circular(999),
+                        border: Border.all(color: Colors.white, width: 1),
+                      ),
+                      child: Text(
+                        '${StoreInboxController.instance.pendingCount}',
+                        style: const TextStyle(color: Colors.white, fontSize: 10.5, fontWeight: FontWeight.w900),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ],
+        ),
       ),
       floatingActionButton: FloatingActionButton.extended(
         backgroundColor: AppTheme.primary,
@@ -570,7 +629,10 @@ class _OrdersScreenState extends State<OrdersScreen> {
           if (created == true) _loadOrders();
         },
       ),
-      body: Column(
+      body: TabBarView(
+        controller: _tabCtrl,
+        children: [
+          Column(
         children: [
           Padding(
             padding: const EdgeInsets.fromLTRB(12, 10, 12, 6),
@@ -663,6 +725,25 @@ class _OrdersScreenState extends State<OrdersScreen> {
                                         Row(
                                           children: [
                                             Text('#${o['id']}', style: const TextStyle(fontWeight: FontWeight.w900, color: AppTheme.primary)),
+                                            if ((o['order_source'] ?? '').toString().toLowerCase() == 'store' ||
+                                                o['external_store_order_id'] != null) ...[
+                                              const SizedBox(width: 5),
+                                              Container(
+                                                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+                                                decoration: BoxDecoration(
+                                                  color: const Color(0xFFEA580C).withOpacity(0.14),
+                                                  borderRadius: BorderRadius.circular(6),
+                                                ),
+                                                child: Text(
+                                                  '🛍️ متجر #${o['external_store_order_id'] ?? ''}',
+                                                  style: const TextStyle(
+                                                    color: Color(0xFFEA580C),
+                                                    fontSize: 10,
+                                                    fontWeight: FontWeight.w900,
+                                                  ),
+                                                ),
+                                              ),
+                                            ],
                                             const SizedBox(width: 8),
                                             Expanded(
                                               child: Text((o['customer_name'] ?? '').toString(),
@@ -705,6 +786,20 @@ class _OrdersScreenState extends State<OrdersScreen> {
                             },
                           ),
                   ),
+          ),
+        ],
+      ),
+          StoreInboxView(
+            onOrderApproved: _loadOrders,
+            onEditInAddOrder: (storeOrderId) async {
+              final saved = await Navigator.of(context).push<bool>(
+                MaterialPageRoute(builder: (_) => AddOrderScreen(initialStoreOrderId: storeOrderId)),
+              );
+              if (saved == true) {
+                _loadOrders();
+                StoreInboxController.instance.refreshPendingCount();
+              }
+            },
           ),
         ],
       ),

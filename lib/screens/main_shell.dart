@@ -5,6 +5,7 @@ import '../core/app_theme.dart';
 import '../core/notification_service.dart';
 import '../core/offline_expense_queue.dart';
 import '../core/offline_order_queue.dart';
+import '../widgets/store_inbox_view.dart';
 import 'add_order_screen.dart';
 import 'cash_wallets_screen.dart';
 import 'drivers_screen.dart';
@@ -37,9 +38,16 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
         if (mounted) setState(() {});
       });
     }));
+    NotificationService.instance.onNotificationTap = (payload) {
+      if (payload == 'store_order' && mounted) {
+        setState(() => _index = 2);
+        StoreInboxController.instance.requestOpenInboxTab();
+      }
+    };
     NotificationService.instance.startPolling();
     OfflineExpenseQueue.instance.startAutoSync();
     OfflineOrderQueue.instance.startAutoSync();
+    unawaited(StoreInboxController.instance.refreshPendingCount());
   }
 
   @override

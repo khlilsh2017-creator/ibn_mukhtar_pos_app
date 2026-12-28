@@ -70,6 +70,7 @@ class _NotificationsSheetState extends State<NotificationsSheet> {
   bool _onlyUnread = false;
 
   IconData _iconFor(AppNotification n) {
+    if (n.type == 'store_order') return Icons.shopping_bag_rounded;
     final t = '${n.type} ${n.title}'.toLowerCase();
     if (t.contains('order') || t.contains('طلب')) return Icons.local_shipping_outlined;
     if (t.contains('stock') || t.contains('نقص') || t.contains('مخزون')) return Icons.inventory_2_outlined;
@@ -80,6 +81,7 @@ class _NotificationsSheetState extends State<NotificationsSheet> {
   }
 
   Color _colorFor(AppNotification n) {
+    if (n.type == 'store_order') return const Color(0xFFEA580C);
     switch (n.severity) {
       case 'danger':
       case 'error':
@@ -195,7 +197,13 @@ class _NotificationsSheetState extends State<NotificationsSheet> {
                               child: Card(
                               color: n.isRead ? null : color.withOpacity(0.06),
                               child: ListTile(
-                                onTap: () => svc.markRead(n.id),
+                                onTap: () {
+                                  svc.markRead(n.id);
+                                  if (n.type == 'store_order') {
+                                    Navigator.pop(context);
+                                    svc.onNotificationTap?.call('store_order');
+                                  }
+                                },
                                 leading: CircleAvatar(
                                   backgroundColor: color.withOpacity(0.14),
                                   child: Icon(_iconFor(n), color: color, size: 20),

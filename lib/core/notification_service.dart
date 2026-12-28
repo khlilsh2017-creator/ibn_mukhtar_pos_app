@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'api_client.dart';
+import '../widgets/store_inbox_view.dart';
 
 @pragma('vm:entry-point')
 Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
@@ -54,6 +55,11 @@ class NotificationService extends ChangeNotifier {
   static const String _channelId = 'ibn_mukhtar_pos_alerts';
   static const String _channelName = 'تنبيهات إدارة لمسات منزلية';
   static const String _channelDesc = 'إشعارات الطلبات الجديدة والنواقص وتحديثات النظام المحاسبي';
+  static const String _storeChannelId = 'ibn_mukhtar_store_orders';
+  static const String _storeChannelName = 'طلبات المتجر الإلكتروني';
+  static const String _storeChannelDesc = 'تنبيهات فورية عالية الأهمية عند وصول طلبات جديدة من المتجر الإلكتروني';
+
+  void Function(String? payload)? onNotificationTap;
 
   static const String _kDismissedIdsKey = 'pos_dismissed_notif_ids';
   final FlutterLocalNotificationsPlugin _plugin = FlutterLocalNotificationsPlugin();
@@ -79,7 +85,12 @@ class NotificationService extends ChangeNotifier {
     const androidInit = AndroidInitializationSettings('@mipmap/ic_launcher');
     const settings = InitializationSettings(android: androidInit);
     try {
-      await _plugin.initialize(settings);
+      await _plugin.initialize(
+        settings,
+        onDidReceiveNotificationResponse: (resp) {
+          onNotificationTap?.call(resp.payload);
+        },
+      );
       final androidPlugin =
           _plugin.resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>();
       await androidPlugin?.requestNotificationsPermission();
@@ -88,6 +99,16 @@ class NotificationService extends ChangeNotifier {
           _channelId,
           _channelName,
           description: _channelDesc,
+          importance: Importance.max,
+          playSound: true,
+          enableVibration: true,
+        ),
+      );
+      await androidPlugin?.createNotificationChannel(
+        const AndroidNotificationChannel(
+          _storeChannelId,
+          _storeChannelName,
+          description: _storeChannelDesc,
           importance: Importance.max,
           playSound: true,
           enableVibration: true,
@@ -125,7 +146,11 @@ class NotificationService extends ChangeNotifier {
         }
       });
 
-      FirebaseMessaging.onMessageOpenedApp.listen((_) {
+      FirebaseMessaging.onMessageOpenedApp.listen((RemoteMessage msg) {
+        final t = (msg.data['type'] ?? '').toString();
+        if (t == 'store_order') {
+          onNotificationTap?.call('store_order');
+        }
         if (ApiClient.instance.isLoggedIn) {
           refresh(silent: true);
         }
@@ -210,13 +235,24 @@ class NotificationService extends ChangeNotifier {
           .toList();
 
       // Trigger local Android system notifications for brand-new unread items
+      bool sawStoreOrder = false;
       for (final n in list) {
+        if (n.type == 'store_order') sawStoreOrder = true;
         if (!n.isRead && n.id.isNotEmpty && !_shownLocalIds.contains(n.id)) {
           _shownLocalIds.add(n.id);
           if (_firstFetchDone) {
-            await _showRawBanner(n.id, n.title, n.body);
+            await _showRawBanner(
+              n.id,
+              n.title,
+              n.body,
+              isStoreOrder: n.type == 'store_order',
+              payload: n.type,
+            );
           }
         }
+      }
+      if (sawStoreOrder) {
+        unawaited(StoreInboxController.instance.refreshPendingCount());
       }
       _firstFetchDone = true;
       _items = list;
@@ -227,22 +263,30 @@ class NotificationService extends ChangeNotifier {
     }
   }
 
-  Future<void> _showRawBanner(String key, String title, String body) async {
+  Future<void> _showRawBanner(
+    String key,
+    String title,
+    String body, {
+    bool isStoreOrder = false,
+    String? payload,
+  }) async {
     try {
-      const androidDetails = AndroidNotificationDetails(
-        _channelId,
-        _channelName,
-        channelDescription: _channelDesc,
+      final androidDetails = AndroidNotificationDetails(
+        isStoreOrder ? _storeChannelId : _channelId,
+        isStoreOrder ? _storeChannelName : _channelName,
+        channelDescription: isStoreOrder ? _storeChannelDesc : _channelDesc,
         importance: Importance.max,
         priority: Priority.high,
         playSound: true,
         enableVibration: true,
+        ticker: isStoreOrder ? 'طلب متجر إلكتروني جديد' : null,
       );
       await _plugin.show(
         key.hashCode & 0x7FFFFFFF,
         title,
         body,
-        const NotificationDetails(android: androidDetails),
+        NotificationDetails(android: androidDetails),
+        payload: payload,
       );
     } catch (_) {}
   }

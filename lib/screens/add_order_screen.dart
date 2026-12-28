@@ -16,6 +16,7 @@ import '../core/pdf_invoice_service.dart';
 import '../widgets/notifications_sheet.dart';
 import '../widgets/image_annotator_dialog.dart';
 import '../widgets/quick_toast.dart';
+import '../widgets/store_inbox_view.dart';
 import 'server_settings_screen.dart';
 
 class _OrderLine {
@@ -121,6 +122,7 @@ class AddOrderScreen extends StatefulWidget {
   final VoidCallback? onOpenDrawer;
   final VoidCallback? onOrderCreated;
   final int? initialEditOrderId;
+  final int? initialStoreOrderId;
 
   const AddOrderScreen({
     super.key,
@@ -128,6 +130,7 @@ class AddOrderScreen extends StatefulWidget {
     this.onOpenDrawer,
     this.onOrderCreated,
     this.initialEditOrderId,
+    this.initialStoreOrderId,
   });
 
   @override
@@ -183,6 +186,11 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
   String? _editingOrderStatus;
   String? _editingOfflineLocalId;
   String? _currentDraftId;
+  int? _activeStoreOrderId;
+  String? _activeStoreOrderRef;
+  String? _storePaymentProofUrl;
+  List<Map<String, dynamic>> _unmatchedStoreItems = [];
+  List<Map<String, dynamic>> _storeProductLinks = [];
 
   String _paymentMethod = 'عند الاستلام';
   String _deliveryFeePayment = 'مع الطلب'; // 'مع الطلب' or 'عند الاستلام'
@@ -665,6 +673,9 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
     await loadMeta();
     if (widget.initialEditOrderId != null && _editingOrderId == null) {
       await _loadOrderForEdit(widget.initialEditOrderId!);
+    }
+    if (widget.initialStoreOrderId != null && _activeStoreOrderId == null) {
+      await _loadStoreOrderForApproval(widget.initialStoreOrderId!);
     }
     await _loadProducts();
   }
@@ -2386,9 +2397,317 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
   }
 
   // ---- Recent Orders Modal (Print / Edit / Assign Driver like add_order_ph.html) ----
+  Future<void> _loadStoreOrderForApproval(int storeOrderId) async {
+    try {
+      final res = await ApiClient.instance.get('/api/store-orders/$storeOrderId');
+      if (res is! Map) return;
+      final ord = res['order'] is Map ? Map<String, dynamic>.from(res['order']) : <String, dynamic>{};
+      final sett = res['settings'] is Map ? Map<String, dynamic>.from(res['settings']) : <String, dynamic>{};
+      final rawItems = (ord['items'] is List)
+          ? (ord['items'] as List).whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList()
+          : <Map<String, dynamic>>[];
+
+      final mainPhone = _normalizeYemeniPhone((ord['phone'] ?? ord['whatsapp'] ?? '').toString());
+      final waPhone = _normalizeYemeniPhone((ord['whatsapp'] ?? '').toString());
+      final extraPhones = <String>[];
+      if (waPhone.isNotEmpty && waPhone != mainPhone) extraPhones.add(waPhone);
+
+      final region = (ord['region'] ?? ord['governorate'] ?? 'صنعاء').toString().trim();
+      final gov = region.isEmpty ? 'صنعاء' : region;
+      final addr = (ord['address'] ?? '').toString().trim();
+      final matchedCust = ord['matched_customer'] is Map ? Map<String, dynamic>.from(ord['matched_customer']) : null;
+      final storeRef = (ord['store_order_id'] ?? storeOrderId).toString();
+      final defDrv = sett['default_driver_id'] != null ? Fmt.toInt(sett['default_driver_id']) : null;
+
+      final loadedLines = <_OrderLine>[];
+      final unmatched = <Map<String, dynamic>>[];
+      final links = <Map<String, dynamic>>[];
+
+      for (final it in rawItems) {
+        final matched = it['matched'] == true || Fmt.toInt(it['local_product_id']) > 0;
+        final qty = Fmt.toDouble(it['quantity'], 1);
+        final unitPrice = Fmt.toDouble(it['unit_price'] ?? it['store_price'] ?? it['local_price']);
+        if (matched && Fmt.toInt(it['local_product_id']) > 0) {
+          final pid = Fmt.toInt(it['local_product_id']);
+          loadedLines.add(
+            _OrderLine(
+              productId: pid,
+              name: (it['local_product_name'] ?? it['store_name'] ?? 'صنف').toString(),
+              unitPrice: unitPrice,
+              cost: Fmt.toDouble(it['local_cost']),
+              quantity: qty,
+            ),
+          );
+          if (it['store_product_id'] != null) {
+            links.add({
+              'store_product_id': it['store_product_id'],
+              'local_product_id': pid,
+              if (it['variant_id'] != null) 'local_variant_id': Fmt.toInt(it['variant_id']),
+            });
+          }
+        } else {
+          unmatched.add(it);
+        }
+      }
+
+      final pmRaw = (ord['payment_method'] ?? '').toString().toLowerCase();
+      final resolvedPm = (pmRaw.contains('transfer') || pmRaw.contains('wallet') || pmRaw.contains('حوال') || pmRaw.contains('محفظ'))
+          ? 'مدفوع مسبقاً (محفظة)'
+          : 'عند الاستلام';
+
+      if (!mounted) return;
+      setState(() {
+        _editingOrderId = null;
+        _editingOrderStatus = null;
+        _editingOfflineLocalId = null;
+        _activeStoreOrderId = storeOrderId;
+        _activeStoreOrderRef = storeRef;
+        _storePaymentProofUrl = (ord['payment_proof_url'] ?? '').toString().trim();
+        _unmatchedStoreItems = unmatched;
+        _storeProductLinks = links;
+        _customer = _SelectedCustomer(
+          id: matchedCust != null ? Fmt.toInt(matchedCust['id']) : null,
+          mainPhone: mainPhone,
+          name: (ord['customer_name'] ?? 'عميل متجر').toString(),
+          governorate: gov,
+          address: addr,
+          deliveryType: gov == 'صنعاء' ? 'داخل صنعاء' : 'محافظات',
+          extraPhones: extraPhones,
+        );
+        _items
+          ..clear()
+          ..addAll(loadedLines);
+        _discountType = 'fixed';
+        final infDisc = Fmt.toDouble(ord['inferred_discount']);
+        _discountCtrl.text = infDisc > 0 ? infDisc.toStringAsFixed(0) : '';
+        _notesCtrl.text = '[طلب متجر #$storeRef]';
+        _paymentMethod = resolvedPm;
+        if (defDrv != null && defDrv > 0 && _drivers.any((d) => Fmt.toInt(d['id']) == defDrv)) {
+          _driverId = defDrv;
+        }
+      });
+      _recalcMixedFromWallet();
+      QuickToast.show(
+        context,
+        unmatched.isEmpty
+            ? 'تم تحميل طلب المتجر #$storeRef للتعديل ✓'
+            : 'تم تحميل طلب المتجر #$storeRef (${unmatched.length} أصناف تحتاج ربط)',
+      );
+    } catch (e) {
+      if (mounted) QuickToast.show(context, 'تعذر تحميل طلب المتجر: $e', isError: true);
+    }
+  }
+
+  Future<void> _linkUnmatchedStoreItem(int idx, Map<String, dynamic> storeItem, Map<String, dynamic> localProd) async {
+    final storeOrderId = _activeStoreOrderId;
+    if (storeOrderId == null) return;
+    final localPid = Fmt.toInt(localProd['id']);
+    final qty = Fmt.toDouble(storeItem['quantity'], 1);
+    final storePrice = Fmt.toDouble(storeItem['unit_price'] ?? storeItem['store_price'] ?? localProd['sale_price'] ?? localProd['price']);
+    try {
+      await ApiClient.instance.post('/api/store-orders/$storeOrderId/link-product', {
+        'store_product_id': storeItem['store_product_id'],
+        'local_product_id': localPid,
+        'save_to_store': true,
+      });
+    } catch (_) {}
+    if (!mounted) return;
+    setState(() {
+      _items.add(
+        _OrderLine(
+          productId: localPid,
+          name: (localProd['name'] ?? storeItem['store_name'] ?? 'صنف').toString(),
+          unitPrice: storePrice,
+          cost: Fmt.toDouble(localProd['cost_price'] ?? localProd['cost']),
+          quantity: qty,
+        ),
+      );
+      _storeProductLinks.add({
+        'store_product_id': storeItem['store_product_id'],
+        'local_product_id': localPid,
+      });
+      if (idx >= 0 && idx < _unmatchedStoreItems.length) {
+        _unmatchedStoreItems.removeAt(idx);
+      }
+    });
+    _recalcMixedFromWallet();
+    QuickToast.show(context, 'تم ربط وإضافة الصنف للسلة ✓');
+  }
+
+  Widget _buildActiveStoreOrderSection() {
+    if (_activeStoreOrderId == null) return const SizedBox.shrink();
+    final proof = (_storePaymentProofUrl ?? '').trim();
+    return Column(
+      children: [
+        Container(
+          margin: const EdgeInsets.only(bottom: 8),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          decoration: BoxDecoration(
+            color: const Color(0xFFEA580C).withOpacity(0.1),
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: const Color(0xFFEA580C).withOpacity(0.5)),
+          ),
+          child: Row(
+            children: [
+              const Icon(Icons.shopping_bag_rounded, color: Color(0xFFEA580C), size: 20),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'تعديل واعتماد طلب متجر #${_activeStoreOrderRef ?? _activeStoreOrderId}',
+                  style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 13, color: Color(0xFF9A3412)),
+                ),
+              ),
+              if (proof.isNotEmpty)
+                TextButton.icon(
+                  style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
+                  icon: const Icon(Icons.receipt_long, size: 16),
+                  label: const Text('الإيصال', style: TextStyle(fontSize: 11.5)),
+                  onPressed: () => showPaymentProofViewer(context, proof),
+                ),
+              IconButton(
+                visualDensity: VisualDensity.compact,
+                tooltip: 'إلغاء ربط طلب المتجر',
+                icon: const Icon(Icons.close, size: 18, color: AppTheme.danger),
+                onPressed: () => setState(() {
+                  _activeStoreOrderId = null;
+                  _activeStoreOrderRef = null;
+                  _storePaymentProofUrl = null;
+                  _unmatchedStoreItems.clear();
+                  _storeProductLinks.clear();
+                }),
+              ),
+            ],
+          ),
+        ),
+        if (_unmatchedStoreItems.isNotEmpty)
+          Container(
+            margin: const EdgeInsets.only(bottom: 10),
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: const Color(0xFFFFF7ED),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: const Color(0xFFEA580C), width: 1.3),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '⚠ أصناف غير مربوطة من المتجر (${_unmatchedStoreItems.length})',
+                  style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 13, color: Color(0xFFEA580C)),
+                ),
+                const SizedBox(height: 6),
+                ..._unmatchedStoreItems.asMap().entries.map((entry) {
+                  final idx = entry.key;
+                  final it = entry.value;
+                  final suggestions = (it['suggestions'] is List)
+                      ? (it['suggestions'] as List).whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList()
+                      : <Map<String, dynamic>>[];
+                  final qty = Fmt.toDouble(it['quantity'], 1);
+                  final price = Fmt.toDouble(it['unit_price'] ?? it['store_price']);
+                  return Container(
+                    margin: const EdgeInsets.only(bottom: 6),
+                    padding: const EdgeInsets.all(8),
+                    decoration: BoxDecoration(
+                      color: Colors.white,
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: Colors.orange.shade200),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                '${it['store_name'] ?? 'صنف'} × ${Fmt.qty(qty)} (${Fmt.money(price)})',
+                                style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 12.5),
+                              ),
+                            ),
+                            IconButton(
+                              visualDensity: VisualDensity.compact,
+                              tooltip: 'تجاهل الصنف',
+                              icon: const Icon(Icons.close, size: 17, color: AppTheme.danger),
+                              onPressed: () => setState(() => _unmatchedStoreItems.removeAt(idx)),
+                            ),
+                          ],
+                        ),
+                        if (suggestions.isNotEmpty)
+                          Wrap(
+                            spacing: 6,
+                            runSpacing: 4,
+                            children: suggestions.take(3).map((sug) {
+                              return ActionChip(
+                                visualDensity: VisualDensity.compact,
+                                avatar: const Icon(Icons.link, size: 14, color: AppTheme.primary),
+                                label: Text('${sug['name']}', style: const TextStyle(fontSize: 11)),
+                                onPressed: () => _linkUnmatchedStoreItem(idx, it, sug),
+                              );
+                            }).toList(),
+                          ),
+                        const SizedBox(height: 4),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: OutlinedButton.icon(
+                                style: OutlinedButton.styleFrom(visualDensity: VisualDensity.compact),
+                                icon: const Icon(Icons.search, size: 15),
+                                label: const Text('بحث وربط', style: TextStyle(fontSize: 11)),
+                                onPressed: () async {
+                                  final picked = await StoreOrderActions.pickLocalProduct(
+                                    context,
+                                    initialQuery: (it['store_name'] ?? '').toString(),
+                                  );
+                                  if (picked != null) {
+                                    await _linkUnmatchedStoreItem(idx, it, picked);
+                                  }
+                                },
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            Expanded(
+                              child: FilledButton.tonalIcon(
+                                style: FilledButton.styleFrom(visualDensity: VisualDensity.compact),
+                                icon: const Icon(Icons.add, size: 15),
+                                label: const Text('إنشاء سريع', style: TextStyle(fontSize: 11)),
+                                onPressed: () async {
+                                  final created = await StoreOrderActions.quickCreateProduct(
+                                    context,
+                                    storeOrderId: _activeStoreOrderId!,
+                                    storeProductId: it['store_product_id'],
+                                    defaultName: (it['store_name'] ?? '').toString(),
+                                    defaultPrice: price,
+                                  );
+                                  if (created != null) {
+                                    final prodMap = created['product'] is Map
+                                        ? Map<String, dynamic>.from(created['product'])
+                                        : {
+                                            'id': created['product_id'] ?? created['id'],
+                                            'name': it['store_name'],
+                                            'price': price,
+                                          };
+                                    await _linkUnmatchedStoreItem(idx, it, prodMap);
+                                  }
+                                },
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  );
+                }),
+              ],
+            ),
+          ),
+      ],
+    );
+  }
+
   Future<void> _openRecentOrdersModal() async {
     final searchCtrl = TextEditingController();
     List<Map<String, dynamic>> orders = [];
+    List<Map<String, dynamic>> storeOrders = [];
+    int modalSection = 0; // 0 = recent online orders, 1 = pending store orders
     bool loading = true;
     bool fetchStarted = false;
     String? errorMsg;
@@ -2435,6 +2754,13 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
       } catch (e) {
         if (orders.isEmpty) errorMsg = e.toString();
       }
+      try {
+        final sRes = await ApiClient.instance.get('/api/store-orders', query: {'status': 'pending', 'limit': 50});
+        if (sRes is Map) {
+          storeOrders = ApiClient.extractList(sRes['orders']);
+          StoreInboxController.instance.setPendingCount(storeOrders.length);
+        }
+      } catch (_) {}
       if (sheetCtx.mounted) {
         setSheetState(() => loading = false);
       }
@@ -2472,6 +2798,33 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                   Row(
                     children: [
                       Expanded(
+                        child: ChoiceChip(
+                          label: Center(child: Text('آخر الطلبات (${orders.length})', style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 12))),
+                          selected: modalSection == 0,
+                          onSelected: (_) => setSheetState(() => modalSection = 0),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: ChoiceChip(
+                          selectedColor: const Color(0xFFEA580C).withOpacity(0.18),
+                          label: Center(
+                            child: Text(
+                              '🛍️ وارد المتجر (${storeOrders.length})',
+                              style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 12, color: Color(0xFFEA580C)),
+                            ),
+                          ),
+                          selected: modalSection == 1,
+                          onSelected: (_) => setSheetState(() => modalSection = 1),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  if (modalSection == 0)
+                  Row(
+                    children: [
+                      Expanded(
                         child: TextField(
                           controller: searchCtrl,
                           onSubmitted: (_) => fetchOrders(ctx, setSheetState),
@@ -2491,7 +2844,100 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                   ),
                   const SizedBox(height: 10),
                   Expanded(
-                    child: loading
+                    child: modalSection == 1
+                        ? (storeOrders.isEmpty
+                            ? const Center(child: Text('لا توجد طلبات متجر بانتظار الاعتماد'))
+                            : ListView.builder(
+                                controller: scrollCtrl,
+                                itemCount: storeOrders.length,
+                                itemBuilder: (_, i) {
+                                  final so = storeOrders[i];
+                                  final sid = Fmt.toInt(so['id']);
+                                  final sref = (so['store_order_id'] ?? sid).toString();
+                                  final unm = Fmt.toInt(so['unmatched_count']);
+                                  return Card(
+                                    margin: const EdgeInsets.only(bottom: 8),
+                                    child: Padding(
+                                      padding: const EdgeInsets.all(10),
+                                      child: Column(
+                                        crossAxisAlignment: CrossAxisAlignment.start,
+                                        children: [
+                                          Row(
+                                            children: [
+                                              Text('🛍️ #$sref', style: const TextStyle(fontWeight: FontWeight.w900, color: Color(0xFFEA580C))),
+                                              const SizedBox(width: 8),
+                                              Expanded(
+                                                child: Text((so['customer_name'] ?? '').toString(),
+                                                    style: const TextStyle(fontWeight: FontWeight.w800)),
+                                              ),
+                                              Text(Fmt.money(so['total_amount']),
+                                                  style: const TextStyle(fontWeight: FontWeight.w900, color: AppTheme.primary)),
+                                            ],
+                                          ),
+                                          const SizedBox(height: 3),
+                                          Text(
+                                            '${so['phone'] ?? ''} • ${so['region'] ?? ''} ${so['address'] ?? ''}${unm > 0 ? ' • ⚠ غير مربوط: $unm' : ''}',
+                                            style: TextStyle(fontSize: 11.5, color: Colors.grey.shade700),
+                                          ),
+                                          const SizedBox(height: 8),
+                                          Row(
+                                            children: [
+                                              Expanded(
+                                                child: FilledButton.icon(
+                                                  style: FilledButton.styleFrom(
+                                                    backgroundColor: AppTheme.primary,
+                                                    visualDensity: VisualDensity.compact,
+                                                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+                                                  ),
+                                                  icon: const Icon(Icons.edit_note, size: 15),
+                                                  label: const Text('تحميل وتعديل', style: TextStyle(fontSize: 11.5)),
+                                                  onPressed: () {
+                                                    Navigator.pop(ctx);
+                                                    _loadStoreOrderForApproval(sid);
+                                                  },
+                                                ),
+                                              ),
+                                              const SizedBox(width: 6),
+                                              Expanded(
+                                                child: OutlinedButton.icon(
+                                                  style: OutlinedButton.styleFrom(
+                                                    visualDensity: VisualDensity.compact,
+                                                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+                                                  ),
+                                                  icon: const Icon(Icons.check_circle_outline, size: 15, color: AppTheme.success),
+                                                  label: const Text('اعتماد سريع', style: TextStyle(fontSize: 11.5)),
+                                                  onPressed: () async {
+                                                    final ok = await StoreOrderActions.openQuickReviewSheet(
+                                                      context,
+                                                      storeOrderId: sid,
+                                                      onEditFull: (id) {
+                                                        Navigator.pop(ctx);
+                                                        _loadStoreOrderForApproval(id);
+                                                      },
+                                                    );
+                                                    if (ok) fetchOrders(ctx, setSheetState);
+                                                  },
+                                                ),
+                                              ),
+                                              const SizedBox(width: 4),
+                                              IconButton(
+                                                visualDensity: VisualDensity.compact,
+                                                tooltip: 'رفض',
+                                                icon: const Icon(Icons.cancel_outlined, color: AppTheme.danger, size: 19),
+                                                onPressed: () async {
+                                                  final rej = await StoreOrderActions.rejectOrder(context, sid, storeRef: sref);
+                                                  if (rej) fetchOrders(ctx, setSheetState);
+                                                },
+                                              ),
+                                            ],
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  );
+                                },
+                              ))
+                        : loading
                         ? const Center(child: CircularProgressIndicator())
                         : errorMsg != null
                             ? Center(
@@ -3392,6 +3838,24 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
       if (!mounted) return;
       final orderNum = (res is Map ? (res['order_id'] ?? res['id'] ?? (res['order'] is Map ? res['order']['id'] : null)) : null)?.toString() ?? (_editingOrderId?.toString() ?? '');
 
+      if (!isEdit && _activeStoreOrderId != null) {
+        final soId = _activeStoreOrderId!;
+        try {
+          await ApiClient.instance.post('/api/store-orders/$soId/mark-approved', {
+            'local_online_order_id': Fmt.toInt(orderNum),
+            if (_driverId != null) 'assigned_driver_id': _driverId,
+            'notes': _notesCtrl.text.trim(),
+            'product_links': List<Map<String, dynamic>>.from(_storeProductLinks),
+          });
+          unawaited(StoreInboxController.instance.refreshPendingCount());
+        } catch (_) {}
+        _activeStoreOrderId = null;
+        _activeStoreOrderRef = null;
+        _storePaymentProofUrl = null;
+        _unmatchedStoreItems.clear();
+        _storeProductLinks.clear();
+      }
+
       if (_currentDraftId != null) {
         await _deleteDraftById(_currentDraftId!);
       }
@@ -4211,6 +4675,8 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                                   ),
                                 ),
                         ),
+
+                      _buildActiveStoreOrderSection(),
 
                       // ---- Interactive Customer Card (Opens Modal on Tap!) ----
                       InkWell(
