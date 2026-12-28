@@ -5,12 +5,13 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:image_picker/image_picker.dart';
+import 'package:mobile_scanner/mobile_scanner.dart';
+import 'package:permission_handler/permission_handler.dart';
 import '../core/api_client.dart';
 import '../core/app_theme.dart';
 import '../core/formatters.dart';
 import '../core/offline_order_queue.dart';
 import '../core/pdf_invoice_service.dart';
-import '../widgets/barcode_scanner_sheet.dart';
 import '../widgets/notifications_sheet.dart';
 import '../widgets/image_annotator_dialog.dart';
 import 'server_settings_screen.dart';
@@ -142,6 +143,8 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
   static const _kPrefAutoDraft = 'ord_pref_auto_draft';
   static const _kPrefRememberDriver = 'ord_pref_remember_driver';
   static const _kLastDriverId = 'ord_last_driver_id';
+  static const _kPrefCamAutoClose = 'ord_pref_cam_auto_close';
+  static const _kPrefAutoSaveInvoice = 'ord_pref_auto_save_invoice';
 
   static const _baseGovernorates = [
     'صنعاء',
@@ -198,7 +201,22 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
   bool _prefConfirmRemove = false;
   bool _prefAutoDraft = true;
   bool _prefRememberDriver = true;
+  bool _prefShowNotesInInvoice = false;
+  bool _prefCamAutoClose = true;
+  String _prefAutoSaveInvoice = 'off'; // 'off' | 'image' | 'pdf'
   int? _lastDriverId;
+
+  // Inline Barcode Camera state (renders directly above search bar)
+  bool _inlineCamOpen = false;
+  bool _inlineCamPaused = false;
+  bool _inlineCamTorch = false;
+  bool _inlineCamBusy = false;
+  MobileScannerController? _inlineCamController;
+  String? _inlineCamFeedback;
+  bool _inlineCamFeedbackIsErr = false;
+  String _lastScanCode = '';
+  DateTime? _lastScanAt;
+  Timer? _inlineCamFeedbackTimer;
 
   List<String> _customGovernorates = [];
   List<Map<String, dynamic>> _drafts = [];
@@ -222,6 +240,8 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
   @override
   void dispose() {
     _autoDraftTimer?.cancel();
+    _inlineCamFeedbackTimer?.cancel();
+    _inlineCamController?.dispose();
     _searchCtrl.dispose();
     _deliveryFeeCtrl.dispose();
     _discountCtrl.dispose();
@@ -257,6 +277,9 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
       _prefConfirmRemove = prefs.getBool(_kPrefConfirmRemove) ?? false;
       _prefAutoDraft = prefs.getBool(_kPrefAutoDraft) ?? true;
       _prefRememberDriver = prefs.getBool(_kPrefRememberDriver) ?? true;
+      _prefShowNotesInInvoice = prefs.getBool(PdfInvoiceService.kPrefShowNotesInInvoice) ?? false;
+      _prefCamAutoClose = prefs.getBool(_kPrefCamAutoClose) ?? true;
+      _prefAutoSaveInvoice = prefs.getString(_kPrefAutoSaveInvoice) ?? 'off';
       _lastDriverId = prefs.getInt(_kLastDriverId);
       _customGovernorates = prefs.getStringList(_kCustomGovsKey) ?? [];
       _drafts = parsedDrafts;
@@ -266,6 +289,11 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
   Future<void> _savePref(String key, bool val) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(key, val);
+  }
+
+  Future<void> _saveStringPref(String key, String val) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(key, val);
   }
 
   Future<void> _saveLastDriver(int? driverId) async {
@@ -716,6 +744,7 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
     int? currencyId,
     bool share = false,
     bool asImage = false,
+    bool savePdf = false,
   }) async {
     final cInfo = _currencyInfoById(currencyId ?? _currencyId);
     final rate = cInfo['rate'] as double;
@@ -764,7 +793,25 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
     );
     final safeFile = 'order_${refNumber.replaceAll(RegExp(r'[^a-zA-Z0-9_]'), '')}';
     if (asImage) {
-      await PdfInvoiceService.saveAndShareAsImage(bytes, safeFile);
+      final saved = await PdfInvoiceService.saveAndShareAsImage(bytes, safeFile, share: share);
+      if (!share && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(saved != null ? 'تم حفظ صورة الفاتورة في معرض الصور (LamasatInvoices)' : 'تم حفظ صورة الفاتورة'),
+            backgroundColor: AppTheme.success,
+          ),
+        );
+      }
+    } else if (savePdf) {
+      final saved = await PdfInvoiceService.savePdfToDevice(bytes, safeFile);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(saved != null ? 'تم حفظ ملف PDF في التنزيلات (Download/LamasatInvoices)' : 'تم حفظ ملف PDF'),
+            backgroundColor: AppTheme.success,
+          ),
+        );
+      }
     } else if (share) {
       await PdfInvoiceService.sharePdf(bytes, '$safeFile.pdf');
     } else {
@@ -1002,31 +1049,372 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
     _scheduleAutoDraft();
   }
 
-  Future<void> _scanBarcode() async {
-    final code = await showModalBottomSheet<String>(
-      context: context,
-      isScrollControlled: true,
-      builder: (_) => const BarcodeScannerSheet(),
-    );
-    if (code == null || code.trim().isEmpty) return;
-    final q = code.trim().toLowerCase();
-    final localMatch = _products.where((p) => (p['barcode'] ?? '').toString().toLowerCase() == q).toList();
-    if (localMatch.isNotEmpty) {
-      _addProduct(localMatch.first);
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('تمت إضافة: ${localMatch.first['name']}'), backgroundColor: AppTheme.success),
-        );
-      }
+  void _showInlineCamFeedback(String msg, {bool isErr = false}) {
+    _inlineCamFeedbackTimer?.cancel();
+    if (!mounted) return;
+    setState(() {
+      _inlineCamFeedback = msg;
+      _inlineCamFeedbackIsErr = isErr;
+    });
+    _inlineCamFeedbackTimer = Timer(Duration(milliseconds: isErr ? 2400 : 2000), () {
+      if (mounted) setState(() => _inlineCamFeedback = null);
+    });
+  }
+
+  void _closeInlineCamera() {
+    _inlineCamFeedbackTimer?.cancel();
+    final ctrl = _inlineCamController;
+    _inlineCamController = null;
+    ctrl?.dispose();
+    if (mounted) {
+      setState(() {
+        _inlineCamOpen = false;
+        _inlineCamPaused = false;
+        _inlineCamTorch = false;
+        _inlineCamBusy = false;
+        _inlineCamFeedback = null;
+      });
+    }
+  }
+
+  Future<void> _toggleInlineCamera() async {
+    if (_inlineCamOpen) {
+      _closeInlineCamera();
       return;
     }
-    final remote = await ApiClient.instance.searchProductsRemote(code.trim(), includeArchived: _prefShowArchived);
-    if (!mounted) return;
-    if (remote.isNotEmpty) {
-      _addProduct(remote.first);
-    } else {
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('الباركود غير مسجل: $code')));
+    var status = await Permission.camera.status;
+    if (!status.isGranted) {
+      status = await Permission.camera.request();
     }
+    if (!status.isGranted) {
+      if (!mounted) return;
+      await showDialog(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('صلاحية الكاميرا مطلوبة'),
+          content: const Text('يرجى السماح للتطبيق باستخدام الكاميرا لمسح باركود المنتجات.'),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء')),
+            ElevatedButton(
+              onPressed: () {
+                Navigator.pop(ctx);
+                openAppSettings();
+              },
+              child: const Text('فتح الإعدادات'),
+            ),
+          ],
+        ),
+      );
+      return;
+    }
+    _inlineCamController?.dispose();
+    _inlineCamController = MobileScannerController(
+      detectionSpeed: DetectionSpeed.normal,
+      facing: CameraFacing.back,
+      autoStart: true,
+      torchEnabled: false,
+    );
+    if (!mounted) return;
+    setState(() {
+      _inlineCamOpen = true;
+      _inlineCamPaused = false;
+      _inlineCamTorch = false;
+      _inlineCamBusy = false;
+      _inlineCamFeedback = null;
+      _lastScanCode = '';
+      _lastScanAt = null;
+    });
+  }
+
+  Future<void> _toggleInlineCamPause() async {
+    final ctrl = _inlineCamController;
+    if (ctrl == null) return;
+    try {
+      if (_inlineCamPaused) {
+        await ctrl.start();
+        if (mounted) setState(() => _inlineCamPaused = false);
+      } else {
+        await ctrl.stop();
+        if (mounted) setState(() => _inlineCamPaused = true);
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _toggleInlineCamTorch() async {
+    final ctrl = _inlineCamController;
+    if (ctrl == null) return;
+    try {
+      await ctrl.toggleTorch();
+      if (mounted) setState(() => _inlineCamTorch = !_inlineCamTorch);
+    } catch (_) {}
+  }
+
+  Future<void> _switchInlineCamFacing() async {
+    final ctrl = _inlineCamController;
+    if (ctrl == null) return;
+    try {
+      await ctrl.switchCamera();
+    } catch (_) {}
+  }
+
+  Future<void> _onInlineBarcodeDetect(BarcodeCapture capture) async {
+    if (!_inlineCamOpen || _inlineCamPaused || _inlineCamBusy) return;
+    String? raw;
+    for (final b in capture.barcodes) {
+      final v = b.rawValue?.trim();
+      if (v != null && v.isNotEmpty) {
+        raw = v;
+        break;
+      }
+    }
+    if (raw == null || raw.isEmpty) return;
+
+    final now = DateTime.now();
+    if (raw == _lastScanCode && _lastScanAt != null && now.difference(_lastScanAt!).inMilliseconds < 1800) {
+      return;
+    }
+    _inlineCamBusy = true;
+    _lastScanCode = raw;
+    _lastScanAt = now;
+
+    try {
+      final q = raw.toLowerCase();
+      Map<String, dynamic>? matched;
+      for (final p in _products) {
+        final bCode = (p['barcode'] ?? '').toString().trim().toLowerCase();
+        final pCode = (p['product_code'] ?? p['sku'] ?? '').toString().trim().toLowerCase();
+        if (bCode == q || pCode == q) {
+          matched = p;
+          break;
+        }
+      }
+      if (matched == null) {
+        final remote = await ApiClient.instance.searchProductsRemote(raw, includeArchived: _prefShowArchived);
+        if (remote.isNotEmpty) matched = remote.first;
+      }
+      if (!mounted) return;
+      if (matched != null) {
+        HapticFeedback.mediumImpact();
+        _addProduct(matched);
+        final pName = (matched['name'] ?? '').toString();
+        if (_prefCamAutoClose) {
+          _closeInlineCamera();
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('تمت إضافة: $pName'), backgroundColor: AppTheme.success),
+          );
+        } else {
+          _showInlineCamFeedback('✓ تمت الإضافة: $pName');
+        }
+      } else {
+        HapticFeedback.vibrate();
+        _showInlineCamFeedback('✗ الباركود غير مسجل: $raw', isErr: true);
+      }
+    } finally {
+      _inlineCamBusy = false;
+    }
+  }
+
+  Widget _buildInlineCameraBox() {
+    final ctrl = _inlineCamController;
+    return Container(
+      margin: const EdgeInsets.fromLTRB(12, 8, 12, 2),
+      height: 196,
+      decoration: BoxDecoration(
+        color: const Color(0xFF0B1220),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: const Color(0xFF0F3B7A).withOpacity(0.55), width: 1.5),
+        boxShadow: [BoxShadow(color: Colors.black.withOpacity(0.16), blurRadius: 10, offset: const Offset(0, 3))],
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(12.5),
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            if (ctrl != null)
+              MobileScanner(
+                controller: ctrl,
+                onDetect: _onInlineBarcodeDetect,
+                errorBuilder: (context, error) => Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(14),
+                    child: Text(
+                      'تعذر تشغيل الكاميرا: ${error.errorDetails?.message ?? error.errorCode.name}',
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(color: Colors.white, fontSize: 12.5),
+                    ),
+                  ),
+                ),
+              ),
+            if (_inlineCamPaused)
+              Container(
+                color: Colors.black.withOpacity(0.6),
+                alignment: Alignment.center,
+                child: const Text(
+                  'الكاميرا متوقفة مؤقتاً',
+                  style: TextStyle(color: Colors.white, fontWeight: FontWeight.w800, fontSize: 13.5),
+                ),
+              ),
+            // Targeting Frame
+            IgnorePointer(
+              child: Center(
+                child: Container(
+                  width: 230,
+                  height: 92,
+                  decoration: BoxDecoration(
+                    border: Border.all(
+                      color: _inlineCamFeedbackIsErr ? Colors.redAccent : const Color(0xFF22C55E),
+                      width: 2.2,
+                    ),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                ),
+              ),
+            ),
+            // Top Status Bar
+            Positioned(
+              top: 6,
+              right: 8,
+              left: 8,
+              child: Row(
+                children: [
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: Colors.black.withOpacity(0.62),
+                      borderRadius: BorderRadius.circular(20),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Container(
+                          width: 7,
+                          height: 7,
+                          decoration: BoxDecoration(
+                            color: _inlineCamPaused ? Colors.amber : const Color(0xFF22C55E),
+                            shape: BoxShape.circle,
+                          ),
+                        ),
+                        const SizedBox(width: 5),
+                        Text(
+                          _prefCamAutoClose ? 'قارئ الباركود • يغلق بعد الإضافة' : 'قارئ الباركود • مسح مستمر',
+                          style: const TextStyle(color: Colors.white, fontSize: 10.5, fontWeight: FontWeight.w700),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const Spacer(),
+                  InkWell(
+                    onTap: _closeInlineCamera,
+                    child: Container(
+                      padding: const EdgeInsets.all(5),
+                      decoration: BoxDecoration(
+                        color: Colors.black.withOpacity(0.62),
+                        shape: BoxShape.circle,
+                      ),
+                      child: const Icon(Icons.close, color: Colors.white, size: 16),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            // Live Scan Feedback Pill
+            if (_inlineCamFeedback != null)
+              Positioned(
+                bottom: 44,
+                right: 12,
+                left: 12,
+                child: Center(
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+                    decoration: BoxDecoration(
+                      color: _inlineCamFeedbackIsErr
+                          ? Colors.red.shade700.withOpacity(0.92)
+                          : const Color(0xFF15803D).withOpacity(0.92),
+                      borderRadius: BorderRadius.circular(20),
+                    ),
+                    child: Text(
+                      _inlineCamFeedback!,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(color: Colors.white, fontSize: 11.5, fontWeight: FontWeight.w800),
+                    ),
+                  ),
+                ),
+              ),
+            // Bottom Controls Bar
+            Positioned(
+              bottom: 6,
+              right: 8,
+              left: 8,
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  _inlineCamBtn(
+                    icon: _inlineCamPaused ? Icons.play_arrow_rounded : Icons.pause_rounded,
+                    label: _inlineCamPaused ? 'استئناف' : 'إيقاف مؤقت',
+                    onTap: _toggleInlineCamPause,
+                  ),
+                  const SizedBox(width: 6),
+                  _inlineCamBtn(
+                    icon: _inlineCamTorch ? Icons.flash_on_rounded : Icons.flash_off_rounded,
+                    label: 'فلاش',
+                    active: _inlineCamTorch,
+                    onTap: _toggleInlineCamTorch,
+                  ),
+                  const SizedBox(width: 6),
+                  _inlineCamBtn(
+                    icon: Icons.cameraswitch_rounded,
+                    label: 'تبديل',
+                    onTap: _switchInlineCamFacing,
+                  ),
+                  const SizedBox(width: 6),
+                  _inlineCamBtn(
+                    icon: Icons.close_rounded,
+                    label: 'إغلاق',
+                    danger: true,
+                    onTap: _closeInlineCamera,
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _inlineCamBtn({
+    required IconData icon,
+    required String label,
+    required VoidCallback onTap,
+    bool active = false,
+    bool danger = false,
+  }) {
+    final bg = danger
+        ? Colors.red.shade700.withOpacity(0.85)
+        : active
+            ? const Color(0xFFE07414).withOpacity(0.9)
+            : Colors.black.withOpacity(0.65);
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(18),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+        decoration: BoxDecoration(
+          color: bg,
+          borderRadius: BorderRadius.circular(18),
+          border: Border.all(color: Colors.white.withOpacity(0.22)),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, color: Colors.white, size: 15),
+            const SizedBox(width: 4),
+            Text(label, style: const TextStyle(color: Colors.white, fontSize: 10.5, fontWeight: FontWeight.w700)),
+          ],
+        ),
+      ),
+    );
   }
 
   // ---- Financial Totals (base currency) ----
@@ -2553,6 +2941,108 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                         setSheetState(() {});
                       },
                     ),
+                    const Divider(height: 1),
+                    SwitchListTile(
+                      title: const Text('إظهار الملاحظات في الفاتورة'),
+                      subtitle: Text(
+                        _prefShowNotesInInvoice
+                            ? 'الحالة الحالية: ظاهرة في الـ PDF وصورة الفاتورة'
+                            : 'الحالة الحالية: مخفية في الفاتورة (الافتراضي)',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          color: _prefShowNotesInInvoice ? AppTheme.success : Colors.grey,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      value: _prefShowNotesInInvoice,
+                      onChanged: (v) async {
+                        await PdfInvoiceService.setShowNotesInInvoice(v);
+                        setState(() => _prefShowNotesInInvoice = v);
+                        setSheetState(() {});
+                      },
+                    ),
+                    const Divider(height: 1),
+                    SwitchListTile(
+                      title: const Text('إغلاق قارئ الباركود تلقائياً بعد الإضافة'),
+                      subtitle: Text(
+                        _prefCamAutoClose
+                            ? 'الحالة الحالية: يغلق فور مسح وإضافة المنتج (الافتراضي)'
+                            : 'الحالة الحالية: يبقى مفتوحاً للمسح المستمر حتى تغلقه',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          color: _prefCamAutoClose ? AppTheme.primary : const Color(0xFFE07414),
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      value: _prefCamAutoClose,
+                      onChanged: (v) async {
+                        await _savePref(_kPrefCamAutoClose, v);
+                        setState(() => _prefCamAutoClose = v);
+                        setSheetState(() {});
+                      },
+                    ),
+                    const Divider(height: 1),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 12, 16, 14),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Text(
+                            'الحفظ التلقائي للفاتورة بعد حفظ الطلب',
+                            style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14),
+                          ),
+                          const SizedBox(height: 3),
+                          Text(
+                            _prefAutoSaveInvoice == 'image'
+                                ? 'يحفظ صورة الفاتورة تلقائياً في المعرض فور حفظ كل طلب'
+                                : _prefAutoSaveInvoice == 'pdf'
+                                    ? 'يحفظ ملف PDF تلقائياً في التنزيلات فور حفظ كل طلب'
+                                    : 'متوقف — يمكنك الحفظ يدوياً من نافذة حفظ الطلب',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: _prefAutoSaveInvoice == 'off' ? Colors.grey : AppTheme.success,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          const SizedBox(height: 10),
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 6,
+                            children: [
+                              ChoiceChip(
+                                label: const Text('إيقاف'),
+                                selected: _prefAutoSaveInvoice == 'off',
+                                onSelected: (_) async {
+                                  await _saveStringPref(_kPrefAutoSaveInvoice, 'off');
+                                  setState(() => _prefAutoSaveInvoice = 'off');
+                                  setSheetState(() {});
+                                },
+                              ),
+                              ChoiceChip(
+                                avatar: const Icon(Icons.image_outlined, size: 16),
+                                label: const Text('صورة تلقائياً'),
+                                selected: _prefAutoSaveInvoice == 'image',
+                                onSelected: (_) async {
+                                  await _saveStringPref(_kPrefAutoSaveInvoice, 'image');
+                                  setState(() => _prefAutoSaveInvoice = 'image');
+                                  setSheetState(() {});
+                                },
+                              ),
+                              ChoiceChip(
+                                avatar: const Icon(Icons.picture_as_pdf_outlined, size: 16),
+                                label: const Text('PDF تلقائياً'),
+                                selected: _prefAutoSaveInvoice == 'pdf',
+                                onSelected: (_) async {
+                                  await _saveStringPref(_kPrefAutoSaveInvoice, 'pdf');
+                                  setState(() => _prefAutoSaveInvoice = 'pdf');
+                                  setSheetState(() {});
+                                },
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
                   ],
                 ),
               ),
@@ -2802,6 +3292,11 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
           }
           if (!mounted) return;
           setState(() => _submitting = false);
+          if (_prefAutoSaveInvoice == 'image') {
+            unawaited(_printOfflineOrder(queued, asImage: true));
+          } else if (_prefAutoSaveInvoice == 'pdf') {
+            unawaited(_printOfflineOrder(queued, savePdf: true));
+          }
           await showDialog(
             context: context,
             barrierDismissible: false,
@@ -2825,9 +3320,9 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                   onPressed: () => _printOfflineOrder(queued),
                 ),
                 OutlinedButton.icon(
-                  icon: const Icon(Icons.share),
-                  label: const Text('PDF'),
-                  onPressed: () => _printOfflineOrder(queued, share: true),
+                  icon: const Icon(Icons.picture_as_pdf_outlined),
+                  label: const Text('حفظ PDF'),
+                  onPressed: () => _printOfflineOrder(queued, savePdf: true),
                 ),
                 OutlinedButton.icon(
                   icon: const Icon(Icons.image_outlined),
@@ -2888,119 +3383,221 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
 
       setState(() => _submitting = false);
 
+      Future<void> runInvoiceAction({bool share = false, bool asImage = false, bool savePdf = false}) => _printOrderPdfConverted(
+            title: 'فاتورة طلب إنترنت',
+            refNumber: orderNum.isNotEmpty ? '#$orderNum' : 'جديد',
+            date: Fmt.todayIso(),
+            customerName: cust.name,
+            customerPhone: allPhones.join(' - '),
+            customerAddress: snapAddr,
+            paymentMethod: snapPay,
+            deliveryType: snapDelType,
+            deliveryFeePayment: snapDelFeePayment,
+            driverName: snapDriverName,
+            status: _editingOrderStatus ?? 'جديد',
+            rawItemsBase: snapItems,
+            grossSubtotalBase: snapGross,
+            orderDiscountBase: snapOrderDisc,
+            deliveryFeeBase: snapDelivery,
+            totalBase: snapTotal,
+            paidBase: snapPaid > 0 ? snapPaid : null,
+            notes: snapOrderNote,
+            driverNotes: snapDriverNote,
+            currencyId: snapCurrId,
+            share: share,
+            asImage: asImage,
+            savePdf: savePdf,
+          );
+
+      // Auto-save invoice immediately if enabled in Settings
+      if (_prefAutoSaveInvoice == 'image') {
+        unawaited(runInvoiceAction(asImage: true, share: false));
+      } else if (_prefAutoSaveInvoice == 'pdf') {
+        unawaited(runInvoiceAction(savePdf: true));
+      }
+
       await showDialog(
         context: context,
         barrierDismissible: false,
-        builder: (dCtx) => AlertDialog(
-          title: Row(
-            children: [
-              const Icon(Icons.check_circle, color: AppTheme.success),
-              const SizedBox(width: 8),
-              Expanded(child: Text('${isEdit ? 'تم تحديث' : 'تم حفظ'} الطلب ${orderNum.isNotEmpty ? '#$orderNum' : ''}')),
-            ],
+        builder: (dCtx) => Dialog(
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+          insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(18, 20, 18, 16),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Center(
+                  child: Container(
+                    width: 54,
+                    height: 54,
+                    decoration: BoxDecoration(
+                      color: AppTheme.success.withOpacity(0.12),
+                      shape: BoxShape.circle,
+                    ),
+                    child: const Icon(Icons.check_circle_rounded, color: AppTheme.success, size: 36),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Text(
+                  '${isEdit ? 'تم تحديث' : 'تم حفظ'} الطلب ${orderNum.isNotEmpty ? '#$orderNum' : ''}',
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w900),
+                ),
+                const SizedBox(height: 10),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  decoration: BoxDecoration(
+                    color: AppTheme.primary.withOpacity(0.06),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: AppTheme.primary.withOpacity(0.18)),
+                  ),
+                  child: Column(
+                    children: [
+                      Text(
+                        cust.name,
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13.5),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        'الإجمالي النهائي: ${Fmt.money(snapTotal / snapRate, currency: snapCurrCode)}',
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 14.5, color: AppTheme.primary),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 14),
+                if (_prefAutoSaveInvoice != 'off')
+                  Container(
+                    margin: const EdgeInsets.only(bottom: 10),
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                    decoration: BoxDecoration(
+                      color: AppTheme.success.withOpacity(0.1),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        const Icon(Icons.check_circle_outline, size: 15, color: AppTheme.success),
+                        const SizedBox(width: 6),
+                        Text(
+                          _prefAutoSaveInvoice == 'image'
+                              ? 'جارٍ الحفظ التلقائي للفاتورة كصورة في المعرض...'
+                              : 'جارٍ الحفظ التلقائي للفاتورة كملف PDF في التنزيلات...',
+                          style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, color: AppTheme.success),
+                        ),
+                      ],
+                    ),
+                  ),
+                Row(
+                  children: [
+                    Expanded(
+                      child: ElevatedButton.icon(
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: const Color(0xFFE07414),
+                          foregroundColor: Colors.white,
+                          padding: const EdgeInsets.symmetric(vertical: 11),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(11)),
+                        ),
+                        icon: const Icon(Icons.save_alt_rounded, size: 18),
+                        label: const Text('حفظ كصورة', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w800)),
+                        onPressed: () => runInvoiceAction(asImage: true, share: false),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: ElevatedButton.icon(
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: const Color(0xFF0F3B7A),
+                          foregroundColor: Colors.white,
+                          padding: const EdgeInsets.symmetric(vertical: 11),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(11)),
+                        ),
+                        icon: const Icon(Icons.picture_as_pdf_rounded, size: 18),
+                        label: const Text('حفظ PDF', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w800)),
+                        onPressed: () => runInvoiceAction(savePdf: true),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        style: OutlinedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(vertical: 10),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(11)),
+                        ),
+                        icon: const Icon(Icons.print_outlined, size: 17),
+                        label: const Text('طباعة', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700)),
+                        onPressed: () => runInvoiceAction(),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        style: OutlinedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(vertical: 10),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(11)),
+                        ),
+                        icon: const Icon(Icons.share_outlined, size: 17),
+                        label: const Text('مشاركة صورة', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700)),
+                        onPressed: () => runInvoiceAction(asImage: true, share: true),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                const Divider(height: 1),
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    Expanded(
+                      child: ElevatedButton(
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: const Color(0xFF0F3B7A),
+                          foregroundColor: Colors.white,
+                          padding: const EdgeInsets.symmetric(vertical: 12),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(11)),
+                        ),
+                        onPressed: () {
+                          Navigator.pop(dCtx);
+                          if (!widget.embedded && widget.initialEditOrderId != null) {
+                            Navigator.of(context).pop(true);
+                            return;
+                          }
+                          _resetForm(showToast: false);
+                          if (widget.onOrderCreated != null) widget.onOrderCreated!();
+                        },
+                        child: Text(
+                          !widget.embedded && widget.initialEditOrderId != null ? 'العودة للطلبات' : 'عرض الطلبات',
+                          style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w800),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: OutlinedButton(
+                        style: OutlinedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(vertical: 12),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(11)),
+                        ),
+                        onPressed: () {
+                          Navigator.pop(dCtx);
+                          _resetForm(showToast: false);
+                        },
+                        child: const Text('طلب جديد', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700)),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
           ),
-          content: Text('العميل: ${cust.name}\nالإجمالي النهائي: ${Fmt.money(snapTotal / snapRate, currency: snapCurrCode)}'),
-          actions: [
-            OutlinedButton.icon(
-              icon: const Icon(Icons.print),
-              label: const Text('طباعة'),
-              onPressed: () => _printOrderPdfConverted(
-                title: 'فاتورة طلب إنترنت',
-                refNumber: orderNum.isNotEmpty ? '#$orderNum' : 'جديد',
-                date: Fmt.todayIso(),
-                customerName: cust.name,
-                customerPhone: allPhones.join(' - '),
-                customerAddress: snapAddr,
-                paymentMethod: snapPay,
-                deliveryType: snapDelType,
-                deliveryFeePayment: snapDelFeePayment,
-                driverName: snapDriverName,
-                status: _editingOrderStatus ?? 'جديد',
-                rawItemsBase: snapItems,
-                grossSubtotalBase: snapGross,
-                orderDiscountBase: snapOrderDisc,
-                deliveryFeeBase: snapDelivery,
-                totalBase: snapTotal,
-                paidBase: snapPaid > 0 ? snapPaid : null,
-                notes: snapOrderNote,
-                driverNotes: snapDriverNote,
-                currencyId: snapCurrId,
-              ),
-            ),
-            OutlinedButton.icon(
-              icon: const Icon(Icons.share),
-              label: const Text('PDF'),
-              onPressed: () => _printOrderPdfConverted(
-                title: 'فاتورة طلب إنترنت',
-                refNumber: orderNum.isNotEmpty ? '#$orderNum' : 'جديد',
-                date: Fmt.todayIso(),
-                customerName: cust.name,
-                customerPhone: allPhones.join(' - '),
-                customerAddress: snapAddr,
-                paymentMethod: snapPay,
-                deliveryType: snapDelType,
-                deliveryFeePayment: snapDelFeePayment,
-                driverName: snapDriverName,
-                status: _editingOrderStatus ?? 'جديد',
-                rawItemsBase: snapItems,
-                grossSubtotalBase: snapGross,
-                orderDiscountBase: snapOrderDisc,
-                deliveryFeeBase: snapDelivery,
-                totalBase: snapTotal,
-                paidBase: snapPaid > 0 ? snapPaid : null,
-                notes: snapOrderNote,
-                driverNotes: snapDriverNote,
-                currencyId: snapCurrId,
-                share: true,
-              ),
-            ),
-            OutlinedButton.icon(
-              icon: const Icon(Icons.image_outlined),
-              label: const Text('صورة'),
-              onPressed: () => _printOrderPdfConverted(
-                title: 'فاتورة طلب إنترنت',
-                refNumber: orderNum.isNotEmpty ? '#$orderNum' : 'جديد',
-                date: Fmt.todayIso(),
-                customerName: cust.name,
-                customerPhone: allPhones.join(' - '),
-                customerAddress: snapAddr,
-                paymentMethod: snapPay,
-                deliveryType: snapDelType,
-                deliveryFeePayment: snapDelFeePayment,
-                driverName: snapDriverName,
-                status: _editingOrderStatus ?? 'جديد',
-                rawItemsBase: snapItems,
-                grossSubtotalBase: snapGross,
-                orderDiscountBase: snapOrderDisc,
-                deliveryFeeBase: snapDelivery,
-                totalBase: snapTotal,
-                paidBase: snapPaid > 0 ? snapPaid : null,
-                notes: snapOrderNote,
-                driverNotes: snapDriverNote,
-                currencyId: snapCurrId,
-                asImage: true,
-              ),
-            ),
-            ElevatedButton(
-              onPressed: () {
-                Navigator.pop(dCtx);
-                if (!widget.embedded && widget.initialEditOrderId != null) {
-                  Navigator.of(context).pop(true);
-                  return;
-                }
-                _resetForm(showToast: false);
-                if (widget.onOrderCreated != null) widget.onOrderCreated!();
-              },
-              child: Text(!widget.embedded && widget.initialEditOrderId != null ? 'العودة للطلبات' : 'عرض الطلبات'),
-            ),
-            TextButton(
-              onPressed: () {
-                Navigator.pop(dCtx);
-                _resetForm(showToast: false);
-              },
-              child: const Text('طلب جديد'),
-            ),
-          ],
         ),
       );
     } catch (e) {
@@ -3010,7 +3607,7 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
     }
   }
 
-  Future<void> _printOfflineOrder(OfflineOrderItem item, {bool share = false, bool asImage = false}) async {
+  Future<void> _printOfflineOrder(OfflineOrderItem item, {bool share = false, bool asImage = false, bool savePdf = false}) async {
     final cust = item.customer;
     final phones = <String>[];
     final mp = (cust['mainPhone'] ?? '').toString().trim();
@@ -3065,6 +3662,7 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
       currencyId: item.currencyId,
       share: share,
       asImage: asImage,
+      savePdf: savePdf,
     );
   }
 
@@ -3410,6 +4008,9 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
           ? const Center(child: CircularProgressIndicator())
           : Column(
               children: [
+                // ---- Inline Live Barcode Camera (above search bar) ----
+                if (_inlineCamOpen) _buildInlineCameraBox(),
+
                 // ---- Top Clean Search Bar + Camera + Quick Add Product ----
                 Container(
                   padding: const EdgeInsets.fromLTRB(12, 10, 12, 8),
@@ -3442,9 +4043,12 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                       ),
                       const SizedBox(width: 6),
                       IconButton.filled(
-                        tooltip: 'مسح باركود',
-                        onPressed: _scanBarcode,
-                        icon: const Icon(Icons.qr_code_scanner, size: 20),
+                        style: _inlineCamOpen
+                            ? IconButton.styleFrom(backgroundColor: Colors.red.shade600, foregroundColor: Colors.white)
+                            : null,
+                        tooltip: _inlineCamOpen ? 'إغلاق قارئ الباركود' : 'مسح باركود',
+                        onPressed: _toggleInlineCamera,
+                        icon: Icon(_inlineCamOpen ? Icons.videocam_off_rounded : Icons.qr_code_scanner, size: 20),
                       ),
                       const SizedBox(width: 6),
                       FilledButton.tonalIcon(

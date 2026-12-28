@@ -307,7 +307,15 @@ class _OrdersScreenState extends State<OrdersScreen> {
                               notes: (fullOrder['notes'] ?? '').toString(),
                               statusLog: statusLog,
                             );
-                            await PdfInvoiceService.sharePdf(bytes, 'order_$id.pdf');
+                            await PdfInvoiceService.savePdfToDevice(bytes, 'order_$id');
+                            if (context.mounted) {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                const SnackBar(
+                                  content: Text('تم حفظ ملف PDF في التنزيلات (Download/LamasatInvoices)'),
+                                  backgroundColor: AppTheme.success,
+                                ),
+                              );
+                            }
                           },
                         ),
                       ),
@@ -338,6 +346,14 @@ class _OrdersScreenState extends State<OrdersScreen> {
                               statusLog: statusLog,
                             );
                             await PdfInvoiceService.saveAndShareAsImage(bytes, 'order_$id');
+                            if (context.mounted) {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                const SnackBar(
+                                  content: Text('تم حفظ صورة الفاتورة في معرض الصور (LamasatInvoices)'),
+                                  backgroundColor: AppTheme.success,
+                                ),
+                              );
+                            }
                           },
                         ),
                       ),

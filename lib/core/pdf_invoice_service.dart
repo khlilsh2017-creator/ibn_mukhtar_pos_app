@@ -1,10 +1,12 @@
 import 'dart:io';
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 import 'package:flutter/services.dart';
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 import 'package:printing/printing.dart';
 import 'package:share_plus/share_plus.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'api_client.dart';
 import 'formatters.dart';
 
@@ -12,6 +14,28 @@ class PdfInvoiceService {
   static pw.Font? _regularFont;
   static pw.Font? _boldFont;
   static pw.MemoryImage? _logoImage;
+
+  static const String kPrefShowNotesInInvoice = 'pos_show_notes_in_invoice';
+  static const MethodChannel _galleryChannel = MethodChannel('com.ibnalmukhtar.pos/gallery');
+
+  // Brand Identity Colors extracted from Lamasat Logo (Navy Blue #0F3B7A + Warm Amber/Orange #E07414)
+  static final PdfColor _brandNavy = PdfColor.fromHex('#0F3B7A');
+  static final PdfColor _brandNavyDark = PdfColor.fromHex('#0A2A59');
+  static final PdfColor _brandOrange = PdfColor.fromHex('#E07414');
+  static final PdfColor _brandNavySoft = PdfColor.fromHex('#F0F5FB');
+  static final PdfColor _brandNavyBorder = PdfColor.fromHex('#C5D5EA');
+  static final PdfColor _brandOrangeSoft = PdfColor.fromHex('#FFF7ED');
+  static final PdfColor _brandOrangeBorder = PdfColor.fromHex('#FDBA74');
+
+  static Future<bool> getShowNotesInInvoice() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getBool(kPrefShowNotesInInvoice) ?? false;
+  }
+
+  static Future<void> setShowNotesInInvoice(bool value) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(kPrefShowNotesInInvoice, value);
+  }
 
   static Future<void> _ensureAssets() async {
     await ApiClient.instance.loadShopSettings();
@@ -166,108 +190,127 @@ class PdfInvoiceService {
     ];
 
     return pw.Container(
-      padding: const pw.EdgeInsets.all(14),
       decoration: pw.BoxDecoration(
-        color: PdfColor.fromHex('#F8FAFC'),
+        color: _brandNavySoft,
         borderRadius: pw.BorderRadius.circular(10),
-        border: pw.Border.all(color: PdfColor.fromHex('#CBD5E1'), width: 0.9),
+        border: pw.Border.all(color: _brandNavyBorder, width: 1.0),
       ),
-      child: pw.Row(
-        mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
-        crossAxisAlignment: pw.CrossAxisAlignment.center,
+      child: pw.Column(
         children: [
-          pw.Expanded(
+          pw.Container(
+            height: 4,
+            decoration: pw.BoxDecoration(
+              color: _brandOrange,
+              borderRadius: const pw.BorderRadius.only(
+                topLeft: pw.Radius.circular(9),
+                topRight: pw.Radius.circular(9),
+              ),
+            ),
+          ),
+          pw.Padding(
+            padding: const pw.EdgeInsets.all(13),
             child: pw.Row(
+              mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
               crossAxisAlignment: pw.CrossAxisAlignment.center,
               children: [
-                if (_logoImage != null) ...[
-                  pw.Container(
-                    width: 48,
-                    height: 48,
-                    decoration: pw.BoxDecoration(
-                      borderRadius: pw.BorderRadius.circular(8),
-                      border: pw.Border.all(color: PdfColor.fromHex('#E2E8F0'), width: 0.6),
-                    ),
-                    child: pw.ClipRRect(
-                      horizontalRadius: 8,
-                      verticalRadius: 8,
-                      child: pw.Image(_logoImage!, fit: pw.BoxFit.cover),
-                    ),
-                  ),
-                  pw.SizedBox(width: 10),
-                ],
                 pw.Expanded(
-                  child: pw.Column(
-                    crossAxisAlignment: pw.CrossAxisAlignment.start,
+                  child: pw.Row(
+                    crossAxisAlignment: pw.CrossAxisAlignment.center,
                     children: [
-                      pw.Text(
-                        shopName,
-                        style: pw.TextStyle(
-                          fontSize: 16,
-                          fontWeight: pw.FontWeight.bold,
-                          color: PdfColor.fromHex('#0F172A'),
-                        ),
-                      ),
-                      if (subParts.isNotEmpty)
-                        pw.Padding(
-                          padding: const pw.EdgeInsets.only(top: 2),
-                          child: pw.Text(
-                            subParts.join(' - '),
-                            style: pw.TextStyle(fontSize: 9, color: PdfColor.fromHex('#475569')),
-                          ),
-                        ),
-                      pw.SizedBox(height: 4),
-                      pw.Container(
-                        padding: const pw.EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                        decoration: pw.BoxDecoration(
-                          color: PdfColor.fromHex('#1D4ED8'),
-                          borderRadius: pw.BorderRadius.circular(5),
-                        ),
-                        child: pw.Text(
-                          cleanText(title),
-                          style: pw.TextStyle(
-                            fontSize: 10.5,
-                            fontWeight: pw.FontWeight.bold,
+                      if (_logoImage != null) ...[
+                        pw.Container(
+                          width: 50,
+                          height: 50,
+                          decoration: pw.BoxDecoration(
                             color: PdfColors.white,
+                            borderRadius: pw.BorderRadius.circular(8),
+                            border: pw.Border.all(color: _brandOrangeBorder, width: 1.0),
                           ),
+                          child: pw.ClipRRect(
+                            horizontalRadius: 7,
+                            verticalRadius: 7,
+                            child: pw.Image(_logoImage!, fit: pw.BoxFit.cover),
+                          ),
+                        ),
+                        pw.SizedBox(width: 10),
+                      ],
+                      pw.Expanded(
+                        child: pw.Column(
+                          crossAxisAlignment: pw.CrossAxisAlignment.start,
+                          children: [
+                            pw.Text(
+                              shopName,
+                              textAlign: pw.TextAlign.right,
+                              style: pw.TextStyle(
+                                fontSize: 16.5,
+                                fontWeight: pw.FontWeight.bold,
+                                color: _brandNavyDark,
+                              ),
+                            ),
+                            if (subParts.isNotEmpty)
+                              pw.Padding(
+                                padding: const pw.EdgeInsets.only(top: 2),
+                                child: pw.Text(
+                                  subParts.join(' - '),
+                                  textAlign: pw.TextAlign.right,
+                                  style: pw.TextStyle(fontSize: 9, color: PdfColor.fromHex('#475569')),
+                                ),
+                              ),
+                            pw.SizedBox(height: 5),
+                            pw.Container(
+                              padding: const pw.EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+                              decoration: pw.BoxDecoration(
+                                color: _brandNavy,
+                                borderRadius: pw.BorderRadius.circular(5),
+                              ),
+                              child: pw.Text(
+                                cleanText(title),
+                                style: pw.TextStyle(
+                                  fontSize: 10,
+                                  fontWeight: pw.FontWeight.bold,
+                                  color: PdfColors.white,
+                                ),
+                              ),
+                            ),
+                          ],
                         ),
                       ),
                     ],
                   ),
                 ),
+                pw.SizedBox(width: 10),
+                pw.Column(
+                  crossAxisAlignment: pw.CrossAxisAlignment.end,
+                  children: [
+                    if (refNumber != null && refNumber.trim().isNotEmpty)
+                      pw.Text(
+                        'الرقم: ${cleanText(refNumber)}',
+                        style: pw.TextStyle(fontSize: 11, fontWeight: pw.FontWeight.bold, color: _brandNavyDark),
+                      ),
+                    pw.SizedBox(height: 2),
+                    pw.Text(
+                      'التاريخ: ${cleanText(date?.isNotEmpty == true ? date : Fmt.todayIso())}',
+                      style: pw.TextStyle(fontSize: 9.5, color: PdfColor.fromHex('#475569')),
+                    ),
+                    if (badgeText != null && badgeText.trim().isNotEmpty) ...[
+                      pw.SizedBox(height: 4),
+                      pw.Container(
+                        padding: const pw.EdgeInsets.symmetric(horizontal: 8, vertical: 2.5),
+                        decoration: pw.BoxDecoration(
+                          color: _brandOrangeSoft,
+                          borderRadius: pw.BorderRadius.circular(4),
+                          border: pw.Border.all(color: _brandOrangeBorder, width: 0.7),
+                        ),
+                        child: pw.Text(
+                          translateTerm(badgeText),
+                          style: pw.TextStyle(fontSize: 9, fontWeight: pw.FontWeight.bold, color: _brandOrange),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
               ],
             ),
-          ),
-          pw.SizedBox(width: 10),
-          pw.Column(
-            crossAxisAlignment: pw.CrossAxisAlignment.end,
-            children: [
-              if (refNumber != null && refNumber.trim().isNotEmpty)
-                pw.Text(
-                  'الرقم: ${cleanText(refNumber)}',
-                  style: pw.TextStyle(fontSize: 11, fontWeight: pw.FontWeight.bold, color: PdfColor.fromHex('#0F172A')),
-                ),
-              pw.SizedBox(height: 2),
-              pw.Text(
-                'التاريخ: ${cleanText(date?.isNotEmpty == true ? date : Fmt.todayIso())}',
-                style: pw.TextStyle(fontSize: 9.5, color: PdfColor.fromHex('#475569')),
-              ),
-              if (badgeText != null && badgeText.trim().isNotEmpty) ...[
-                pw.SizedBox(height: 4),
-                pw.Container(
-                  padding: const pw.EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-                  decoration: pw.BoxDecoration(
-                    color: PdfColor.fromHex('#EFF6FF'),
-                    borderRadius: pw.BorderRadius.circular(4),
-                    border: pw.Border.all(color: PdfColor.fromHex('#BFDBFE'), width: 0.6),
-                  ),
-                  child: pw.Text(
-                    translateTerm(badgeText),
-                    style: pw.TextStyle(fontSize: 9, fontWeight: pw.FontWeight.bold, color: PdfColor.fromHex('#1D4ED8')),
-                  ),
-                ),
-              ],
-            ],
           ),
         ],
       ),
@@ -324,7 +367,9 @@ class PdfInvoiceService {
     String? currency,
     double exchangeRate = 1.0,
     String? deliveryFeePayment,
+    bool? showNotes,
   }) async {
+    final effectiveShowNotes = showNotes ?? await getShowNotesInInvoice();
     final resolvedRef = refNumber ?? invoiceNumber ?? '';
     final resolvedDate = date ?? dateStr ?? Fmt.todayIso();
     final resolvedStatus = status ?? statusText;
@@ -401,10 +446,16 @@ class PdfInvoiceService {
 
     doc.addPage(
       pw.MultiPage(
-        pageFormat: PdfPageFormat.a4,
-        margin: const pw.EdgeInsets.all(24),
-        textDirection: pw.TextDirection.rtl,
-        theme: theme,
+        pageTheme: pw.PageTheme(
+          pageFormat: PdfPageFormat.a4,
+          margin: const pw.EdgeInsets.all(24),
+          textDirection: pw.TextDirection.rtl,
+          theme: theme,
+          buildBackground: (_) => pw.FullPage(
+            ignoreMargins: true,
+            child: pw.Container(color: PdfColors.white),
+          ),
+        ),
         build: (ctx) => [
           _buildHeader(
             title: title,
@@ -422,16 +473,19 @@ class PdfInvoiceService {
               decoration: pw.BoxDecoration(
                 color: PdfColors.white,
                 borderRadius: pw.BorderRadius.circular(8),
-                border: pw.Border.all(color: PdfColor.fromHex('#E2E8F0'), width: 0.8),
+                border: pw.Border.all(color: _brandNavyBorder, width: 0.8),
               ),
               child: pw.Wrap(
                 spacing: 18,
                 runSpacing: 6,
+                alignment: pw.WrapAlignment.start,
                 children: infoRows
                     .map(
                       (r) => pw.Container(
                         width: 240,
+                        alignment: pw.Alignment.centerRight,
                         child: pw.RichText(
+                          textAlign: pw.TextAlign.right,
                           text: pw.TextSpan(
                             children: [
                               pw.TextSpan(
@@ -462,7 +516,7 @@ class PdfInvoiceService {
 
           // Items Table (pw.Table lays out columns L->R, so reversed order renders RTL: # -> الصنف -> الكمية -> السعر -> [الخصم] -> الإجمالي)
           pw.Table(
-            border: pw.TableBorder.all(color: PdfColor.fromHex('#CBD5E1'), width: 0.7),
+            border: pw.TableBorder.all(color: _brandNavyBorder, width: 0.7),
             columnWidths: hasAnyItemDiscount
                 ? const {
                     0: pw.FixedColumnWidth(76),
@@ -481,7 +535,10 @@ class PdfInvoiceService {
                   },
             children: [
               pw.TableRow(
-                decoration: pw.BoxDecoration(color: PdfColor.fromHex('#1E293B')),
+                decoration: pw.BoxDecoration(
+                  color: _brandNavy,
+                  border: pw.Border(bottom: pw.BorderSide(color: _brandOrange, width: 2.0)),
+                ),
                 children: [
                   _th('الإجمالي'),
                   if (hasAnyItemDiscount) _th('الخصم'),
@@ -510,9 +567,9 @@ class PdfInvoiceService {
                   final note = (it['note'] ?? '').toString();
                   final discTotal = (it['item_disc_total'] as double);
                   return pw.TableRow(
-                    decoration: isEven ? pw.BoxDecoration(color: PdfColor.fromHex('#F8FAFC')) : null,
+                    decoration: isEven ? pw.BoxDecoration(color: _brandNavySoft) : const pw.BoxDecoration(color: PdfColors.white),
                     children: [
-                      _td(Fmt.money(it['line_total'], symbol: ''), align: pw.TextAlign.center, bold: true),
+                      _td(Fmt.money(it['line_total'], symbol: ''), align: pw.TextAlign.center, bold: true, color: _brandNavyDark),
                       if (hasAnyItemDiscount)
                         _td(
                           discTotal > 0 ? '-${Fmt.money(discTotal, symbol: '')}' : '-',
@@ -521,23 +578,31 @@ class PdfInvoiceService {
                         ),
                       _td(Fmt.money(it['unit_price'], symbol: ''), align: pw.TextAlign.center),
                       _td(Fmt.qty(it['qty']), align: pw.TextAlign.center),
-                      pw.Padding(
-                        padding: const pw.EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+                      pw.Container(
+                        alignment: pw.Alignment.centerRight,
+                        padding: const pw.EdgeInsets.symmetric(horizontal: 7, vertical: 6),
                         child: pw.Column(
-                          crossAxisAlignment: pw.CrossAxisAlignment.end,
+                          crossAxisAlignment: pw.CrossAxisAlignment.start,
+                          mainAxisSize: pw.MainAxisSize.min,
                           children: [
-                            pw.Text(
-                              (it['name'] ?? '').toString(),
-                              textAlign: pw.TextAlign.right,
-                              style: pw.TextStyle(fontSize: 9.5, fontWeight: pw.FontWeight.bold, color: PdfColor.fromHex('#0F172A')),
+                            pw.Align(
+                              alignment: pw.Alignment.centerRight,
+                              child: pw.Text(
+                                (it['name'] ?? '').toString(),
+                                textAlign: pw.TextAlign.right,
+                                style: pw.TextStyle(fontSize: 9.5, fontWeight: pw.FontWeight.bold, color: PdfColor.fromHex('#0F172A')),
+                              ),
                             ),
-                            if (note.isNotEmpty)
+                            if (effectiveShowNotes && note.isNotEmpty)
                               pw.Padding(
                                 padding: const pw.EdgeInsets.only(top: 2),
-                                child: pw.Text(
-                                  'ملاحظة: $note',
-                                  textAlign: pw.TextAlign.right,
-                                  style: pw.TextStyle(fontSize: 8.2, color: PdfColor.fromHex('#475569')),
+                                child: pw.Align(
+                                  alignment: pw.Alignment.centerRight,
+                                  child: pw.Text(
+                                    'ملاحظة: $note',
+                                    textAlign: pw.TextAlign.right,
+                                    style: pw.TextStyle(fontSize: 8.2, color: PdfColor.fromHex('#475569')),
+                                  ),
                                 ),
                               ),
                           ],
@@ -558,9 +623,9 @@ class PdfInvoiceService {
               width: 270,
               padding: const pw.EdgeInsets.all(12),
               decoration: pw.BoxDecoration(
-                color: PdfColor.fromHex('#F8FAFC'),
+                color: _brandNavySoft,
                 borderRadius: pw.BorderRadius.circular(8),
-                border: pw.Border.all(color: PdfColor.fromHex('#CBD5E1'), width: 0.8),
+                border: pw.Border.all(color: _brandNavyBorder, width: 1.0),
               ),
               child: pw.Column(
                 children: [
@@ -578,8 +643,8 @@ class PdfInvoiceService {
                           : 'رسوم التوصيل',
                       Fmt.money(deliveryFee, currency: currLabel),
                     ),
-                  pw.Divider(color: PdfColor.fromHex('#CBD5E1'), height: 10),
-                  _sumRow('الإجمالي النهائي', Fmt.money(resolvedTotal, currency: currLabel), bold: true, fontSize: 12, valueColor: PdfColor.fromHex('#1D4ED8')),
+                  pw.Divider(color: _brandOrange, thickness: 1.0, height: 10),
+                  _sumRow('الإجمالي النهائي', Fmt.money(resolvedTotal, currency: currLabel), bold: true, fontSize: 12.5, valueColor: _brandNavy),
                   if (resolvedPaid != null && resolvedPaid > 0) ...[
                     pw.SizedBox(height: 4),
                     _sumRow('المدفوع', Fmt.money(resolvedPaid, currency: currLabel), valueColor: PdfColor.fromHex('#15803D')),
@@ -590,8 +655,8 @@ class PdfInvoiceService {
             ),
           ),
 
-          // Order Notes Box
-          if (orderNoteText.isNotEmpty) ...[
+          // Order Notes Box (hidden by default unless enabled in settings)
+          if (effectiveShowNotes && orderNoteText.isNotEmpty) ...[
             pw.SizedBox(height: 12),
             pw.Container(
               width: double.infinity,
@@ -615,8 +680,8 @@ class PdfInvoiceService {
             ),
           ],
 
-          // Driver Notes Box
-          if (driverNoteText.isNotEmpty) ...[
+          // Driver Notes Box (hidden by default unless enabled in settings)
+          if (effectiveShowNotes && driverNoteText.isNotEmpty) ...[
             pw.SizedBox(height: 8),
             pw.Container(
               width: double.infinity,
@@ -696,10 +761,16 @@ class PdfInvoiceService {
 
     doc.addPage(
       pw.MultiPage(
-        pageFormat: PdfPageFormat.a4,
-        margin: const pw.EdgeInsets.all(22),
-        textDirection: pw.TextDirection.rtl,
-        theme: theme,
+        pageTheme: pw.PageTheme(
+          pageFormat: PdfPageFormat.a4,
+          margin: const pw.EdgeInsets.all(22),
+          textDirection: pw.TextDirection.rtl,
+          theme: theme,
+          buildBackground: (_) => pw.FullPage(
+            ignoreMargins: true,
+            child: pw.Container(color: PdfColors.white),
+          ),
+        ),
         build: (ctx) => [
           _buildHeader(
             title: 'كشف حساب مورد',
@@ -875,9 +946,9 @@ class PdfInvoiceService {
             pw.Container(
               padding: const pw.EdgeInsets.all(12),
               decoration: pw.BoxDecoration(
-                color: PdfColor.fromHex('#F8FAFC'),
+                color: _brandNavySoft,
                 borderRadius: pw.BorderRadius.circular(8),
-                border: pw.Border.all(color: PdfColor.fromHex('#CBD5E1'), width: 0.8),
+                border: pw.Border.all(color: _brandNavyBorder, width: 1.0),
               ),
               child: pw.Column(
                 children: [
@@ -948,19 +1019,24 @@ class PdfInvoiceService {
         ),
       );
 
-  static pw.Widget _td(String text, {pw.TextAlign align = pw.TextAlign.right, bool bold = false, PdfColor? color}) =>
-      pw.Padding(
-        padding: const pw.EdgeInsets.symmetric(horizontal: 6, vertical: 6),
-        child: pw.Text(
-          cleanText(text),
-          textAlign: align,
-          style: pw.TextStyle(
-            fontSize: 9,
-            fontWeight: bold ? pw.FontWeight.bold : pw.FontWeight.normal,
-            color: color ?? PdfColor.fromHex('#0F172A'),
-          ),
+  static pw.Widget _td(String text, {pw.TextAlign align = pw.TextAlign.right, bool bold = false, PdfColor? color}) {
+    final boxAlign = align == pw.TextAlign.center
+        ? pw.Alignment.center
+        : (align == pw.TextAlign.left ? pw.Alignment.centerLeft : pw.Alignment.centerRight);
+    return pw.Container(
+      alignment: boxAlign,
+      padding: const pw.EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+      child: pw.Text(
+        cleanText(text),
+        textAlign: align,
+        style: pw.TextStyle(
+          fontSize: 9,
+          fontWeight: bold ? pw.FontWeight.bold : pw.FontWeight.normal,
+          color: color ?? PdfColor.fromHex('#0F172A'),
         ),
-      );
+      ),
+    );
+  }
 
   static pw.Widget _sumRow(String label, String value, {bool bold = false, double fontSize = 9.5, PdfColor? valueColor}) =>
       pw.Padding(
@@ -996,38 +1072,139 @@ class PdfInvoiceService {
     await Printing.sharePdf(bytes: bytes, filename: fileName);
   }
 
-  /// Rasterizes the PDF invoice to crisp PNG image(s) at 220 DPI, saves a copy
-  /// to Downloads/Lamasat_Invoices when permitted, and opens the Android share/save sheet.
-  static Future<String?> saveAndShareAsImage(Uint8List pdfBytes, String baseName) async {
+  /// Saves a PDF invoice directly to the phone's Downloads folder (Download/LamasatInvoices)
+  /// via native Android MediaStore without opening the share sheet.
+  static Future<String?> savePdfToDevice(Uint8List pdfBytes, String baseName) async {
+    final cleanedBase = baseName.replaceAll(RegExp(r'\.pdf$', caseSensitive: false), '');
+    final safeBase = cleanedBase.replaceAll(RegExp(r'[^a-zA-Z0-9_\-]'), '_');
+    final stamp = DateTime.now().millisecondsSinceEpoch % 100000;
+    final fname = '${safeBase}_$stamp.pdf';
+
+    try {
+      final res = await _galleryChannel.invokeMethod<String>('savePdf', {
+        'bytes': pdfBytes,
+        'name': fname,
+        'folder': 'LamasatInvoices',
+      });
+      if (res != null && res.isNotEmpty) return res;
+    } catch (_) {}
+
+    for (final dirPath in [
+      '/storage/emulated/0/Download/LamasatInvoices',
+      '/storage/emulated/0/Downloads/LamasatInvoices',
+    ]) {
+      try {
+        final dir = Directory(dirPath);
+        if (!await dir.exists()) await dir.create(recursive: true);
+        final outFile = File('${dir.path}/$fname');
+        await outFile.writeAsBytes(pdfBytes, flush: true);
+        return outFile.path;
+      } catch (_) {}
+    }
+
+    try {
+      final tmpFile = File('${Directory.systemTemp.path}/$fname');
+      await tmpFile.writeAsBytes(pdfBytes, flush: true);
+      return tmpFile.path;
+    } catch (_) {}
+    return null;
+  }
+
+  /// Composites a rasterized PDF PNG onto a solid opaque white background
+  /// so it never displays with a black background in Gallery or dark mode.
+  static Future<Uint8List> _flattenPngOnWhite(Uint8List rawPng) async {
+    try {
+      final codec = await ui.instantiateImageCodec(rawPng);
+      final frame = await codec.getNextFrame();
+      final img = frame.image;
+      final w = img.width;
+      final h = img.height;
+
+      final recorder = ui.PictureRecorder();
+      final canvas = ui.Canvas(recorder, ui.Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()));
+      canvas.drawRect(
+        ui.Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()),
+        ui.Paint()..color = const ui.Color(0xFFFFFFFF),
+      );
+      canvas.drawImage(img, ui.Offset.zero, ui.Paint());
+      final picture = recorder.endRecording();
+      final outImg = await picture.toImage(w, h);
+      final data = await outImg.toByteData(format: ui.ImageByteFormat.png);
+      img.dispose();
+      outImg.dispose();
+      if (data != null) return data.buffer.asUint8List();
+    } catch (_) {}
+    return rawPng;
+  }
+
+  /// Rasterizes the PDF invoice to crisp opaque white-background PNG image(s) at 220 DPI.
+  /// By default (`share: false`), saves directly to the phone's Gallery (Pictures/LamasatInvoices)
+  /// without opening the share sheet. Set `share: true` to open the share sheet instead.
+  static Future<String?> saveAndShareAsImage(
+    Uint8List pdfBytes,
+    String baseName, {
+    bool share = false,
+  }) async {
     final safeBase = baseName.replaceAll(RegExp(r'[^a-zA-Z0-9_\-]'), '_');
+    final stamp = DateTime.now().millisecondsSinceEpoch % 100000;
     final List<XFile> files = [];
     String? savedPath;
     int pageNum = 0;
 
     await for (final page in Printing.raster(pdfBytes, dpi: 220)) {
       pageNum++;
-      final pngBytes = await page.toPng();
-      final fname = pageNum == 1 ? '$safeBase.png' : '${safeBase}_p$pageNum.png';
+      final rawPng = await page.toPng();
+      final whitePng = await _flattenPngOnWhite(rawPng);
+      final fname = pageNum == 1 ? '${safeBase}_$stamp.png' : '${safeBase}_${stamp}_p$pageNum.png';
 
-      try {
-        final dlDir = Directory('/storage/emulated/0/Download/Lamasat_Invoices');
-        if (!await dlDir.exists()) {
-          await dlDir.create(recursive: true);
-        }
-        final outFile = File('${dlDir.path}/$fname');
-        await outFile.writeAsBytes(pngBytes, flush: true);
-        savedPath ??= outFile.path;
-        files.add(XFile(outFile.path, mimeType: 'image/png', name: fname));
+      if (share) {
+        final tmpFile = File('${Directory.systemTemp.path}/$fname');
+        await tmpFile.writeAsBytes(whitePng, flush: true);
+        savedPath ??= tmpFile.path;
+        files.add(XFile(tmpFile.path, mimeType: 'image/png', name: fname));
         continue;
+      }
+
+      // Direct save to Android Gallery via native MediaStore channel (zero permissions needed on Android 10+)
+      bool savedViaGallery = false;
+      try {
+        final res = await _galleryChannel.invokeMethod<String>('saveImage', {
+          'bytes': whitePng,
+          'name': fname,
+          'album': 'LamasatInvoices',
+        });
+        if (res != null && res.isNotEmpty) {
+          savedPath ??= res;
+          savedViaGallery = true;
+        }
       } catch (_) {}
 
-      final tmpFile = File('${Directory.systemTemp.path}/$fname');
-      await tmpFile.writeAsBytes(pngBytes, flush: true);
-      savedPath ??= tmpFile.path;
-      files.add(XFile(tmpFile.path, mimeType: 'image/png', name: fname));
+      if (savedViaGallery) continue;
+
+      // Fallback direct file write to Pictures/LamasatInvoices or Download/Lamasat_Invoices
+      for (final dirPath in [
+        '/storage/emulated/0/Pictures/LamasatInvoices',
+        '/storage/emulated/0/Download/Lamasat_Invoices',
+      ]) {
+        try {
+          final dir = Directory(dirPath);
+          if (!await dir.exists()) await dir.create(recursive: true);
+          final outFile = File('${dir.path}/$fname');
+          await outFile.writeAsBytes(whitePng, flush: true);
+          savedPath ??= outFile.path;
+          savedViaGallery = true;
+          break;
+        } catch (_) {}
+      }
+
+      if (!savedViaGallery) {
+        final tmpFile = File('${Directory.systemTemp.path}/$fname');
+        await tmpFile.writeAsBytes(whitePng, flush: true);
+        savedPath ??= tmpFile.path;
+      }
     }
 
-    if (files.isNotEmpty) {
+    if (share && files.isNotEmpty) {
       await Share.shareXFiles(files, text: 'فاتورة - $safeBase');
     }
     return savedPath;

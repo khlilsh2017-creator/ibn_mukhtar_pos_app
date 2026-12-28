@@ -48,6 +48,8 @@ jobs:
           for perm in perms:
               if perm not in txt:
                   txt = txt.replace("<application", f'    <uses-permission android:name="{perm}"/>\n    <application', 1)
+          if "WRITE_EXTERNAL_STORAGE" not in txt:
+              txt = txt.replace("<application", '    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28"/>\n    <application', 1)
           if "android.hardware.camera" not in txt:
               txt = txt.replace("<application", '    <uses-feature android:name="android.hardware.camera" android:required="false"/>\n    <application', 1)
           if "usesCleartextTraffic" not in txt:
@@ -128,6 +130,20 @@ jobs:
           )
           if not pg.exists() or "com.google.mlkit" not in pg.read_text(encoding="utf-8", errors="ignore"):
               pg.write_text(pg_rules, encoding="utf-8")
+
+          # 4c. Inject native Android MediaStore Gallery Saver into MainActivity.kt
+          kt_tpl = Path("scripts/MainActivity.kt")
+          kt_files = list(Path("android/app/src/main/kotlin").rglob("MainActivity.kt"))
+          if kt_tpl.exists() and kt_files:
+              ma_path = kt_files[0]
+              orig_ma = ma_path.read_text(encoding="utf-8")
+              pkg_line = "package com.ibnalmukhtar.ibn_mukhtar_pos_app"
+              for line in orig_ma.splitlines():
+                  if line.strip().startswith("package "):
+                      pkg_line = line.strip()
+                      break
+              ma_code = kt_tpl.read_text(encoding="utf-8").replace("__PACKAGE_LINE__", pkg_line, 1)
+              ma_path.write_text(ma_code, encoding="utf-8")
 
           # 5. Replace Android launcher icons with brand logo & remove default adaptive XML override
           res_root = Path("android/app/src/main/res")

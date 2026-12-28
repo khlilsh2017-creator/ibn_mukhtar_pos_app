@@ -588,7 +588,15 @@ class _SaleScreenState extends State<SaleScreen> with SingleTickerProviderStateM
                   grandTotal: savedGrand,
                   notes: savedNote,
                 );
-                await PdfInvoiceService.sharePdf(bytes, 'invoice_$invNo.pdf');
+                await PdfInvoiceService.savePdfToDevice(bytes, 'invoice_$invNo');
+                if (mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(
+                      content: Text('تم حفظ ملف PDF في التنزيلات (Download/LamasatInvoices)'),
+                      backgroundColor: AppTheme.success,
+                    ),
+                  );
+                }
               },
             ),
             OutlinedButton.icon(
@@ -608,6 +616,14 @@ class _SaleScreenState extends State<SaleScreen> with SingleTickerProviderStateM
                   notes: savedNote,
                 );
                 await PdfInvoiceService.saveAndShareAsImage(bytes, 'invoice_$invNo');
+                if (mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(
+                      content: Text('تم حفظ صورة الفاتورة في معرض الصور (LamasatInvoices)'),
+                      backgroundColor: AppTheme.success,
+                    ),
+                  );
+                }
               },
             ),
             ElevatedButton(onPressed: () => Navigator.pop(context), child: const Text('متابعة')),
@@ -1419,11 +1435,19 @@ class _SaleScreenState extends State<SaleScreen> with SingleTickerProviderStateM
                                         const SizedBox(width: 10),
                                         Expanded(
                                           child: OutlinedButton.icon(
-                                            icon: const Icon(Icons.share),
-                                            label: const Text('مشاركة PDF'),
+                                            icon: const Icon(Icons.picture_as_pdf_outlined),
+                                            label: const Text('حفظ PDF'),
                                             onPressed: () async {
                                               Navigator.pop(bCtx);
-                                              await PdfInvoiceService.sharePdf(bytes, 'invoice_$invKey.pdf');
+                                              await PdfInvoiceService.savePdfToDevice(bytes, 'invoice_$invKey');
+                                              if (mounted) {
+                                                ScaffoldMessenger.of(context).showSnackBar(
+                                                  const SnackBar(
+                                                    content: Text('تم حفظ ملف PDF في التنزيلات (Download/LamasatInvoices)'),
+                                                    backgroundColor: AppTheme.success,
+                                                  ),
+                                                );
+                                              }
                                             },
                                           ),
                                         ),
