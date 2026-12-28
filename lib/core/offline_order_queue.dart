@@ -165,7 +165,13 @@ class OfflineOrderItem {
       final unit = Fmt.toDouble(e['unitPrice'] ?? e['unit_price'] ?? e['price']);
       final disc = Fmt.toDouble(e['discount']);
       final net = ((unit - disc).clamp(0.0, double.infinity)) * qty;
-      return {
+      final variantId = e['variant_id'] ?? e['variantId'];
+      final variantLabel = e['variant_label'] ?? e['variantLabel'];
+      final saleMode = e['sale_mode'] ?? e['saleMode'];
+      final uomId = e['uom_id'] ?? e['uomId'];
+      final uomName = e['uom_name'] ?? e['uomName'];
+      final convFactor = e['conversion_factor'] ?? e['conversionFactor'];
+      return <String, dynamic>{
         'product_id': Fmt.toInt(e['productId'] ?? e['product_id']),
         'product_name': (e['name'] ?? e['product_name'] ?? 'صنف').toString(),
         'quantity': qty,
@@ -174,6 +180,16 @@ class OfflineOrderItem {
         'note': (e['note'] ?? e['notes'] ?? '').toString(),
         'notes': (e['note'] ?? e['notes'] ?? '').toString(),
         'line_total': net,
+        if (variantId != null && Fmt.toInt(variantId) > 0) 'variant_id': Fmt.toInt(variantId),
+        if (variantLabel != null && variantLabel.toString().trim().isNotEmpty)
+          'variant_label': variantLabel.toString().trim(),
+        if (saleMode != null && saleMode.toString().trim().isNotEmpty)
+          'sale_mode': saleMode.toString().trim(),
+        if (uomId != null && Fmt.toInt(uomId) > 0) 'uom_id': Fmt.toInt(uomId),
+        if (uomName != null && uomName.toString().trim().isNotEmpty)
+          'uom_name': uomName.toString().trim(),
+        if (convFactor != null && Fmt.toDouble(convFactor) > 0)
+          'conversion_factor': Fmt.toDouble(convFactor),
       };
     }).toList();
 
@@ -556,7 +572,7 @@ class OfflineOrderQueue extends ChangeNotifier {
           }
 
           // 3. Submit order with immutable client_request_id
-          final res = await ApiClient.instance.post('/online-orders', item.toApiPayload());
+          final res = await ApiClient.instance.post('/online-orders', item.toApiPayload(), operationId: item.clientRequestId, bypassCircuit: true);
           int? createdId;
           if (res is Map) {
             final rawId = res['order_id'] ?? res['id'] ?? (res['order'] is Map ? res['order']['id'] : null);

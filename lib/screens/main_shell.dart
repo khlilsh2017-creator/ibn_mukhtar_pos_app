@@ -44,21 +44,40 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
         StoreInboxController.instance.requestOpenInboxTab();
       }
     };
+    ApiClient.instance.startNetworkMonitoring(onBackOnline: _handleBackOnline);
     NotificationService.instance.startPolling();
     OfflineExpenseQueue.instance.startAutoSync();
     OfflineOrderQueue.instance.startAutoSync();
     unawaited(StoreInboxController.instance.refreshPendingCount());
   }
 
+  void _handleBackOnline() {
+    if (!ApiClient.instance.isLoggedIn) return;
+    if (OfflineOrderQueue.instance.hasPending) {
+      unawaited(OfflineOrderQueue.instance.syncAll());
+    }
+    if (OfflineExpenseQueue.instance.hasPending) {
+      unawaited(OfflineExpenseQueue.instance.syncAll());
+    }
+    unawaited(ApiClient.instance.syncCatalogDelta(silent: true));
+    unawaited(StoreInboxController.instance.refreshPendingCount());
+  }
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) {
-      unawaited(ApiClient.instance.resolveBestConnection(allowSubnetScan: true, silent: true).then((_) {
-        if (OfflineOrderQueue.instance.hasPending) {
-          unawaited(OfflineOrderQueue.instance.syncAll());
-        }
-        if (OfflineExpenseQueue.instance.hasPending) {
-          unawaited(OfflineExpenseQueue.instance.syncAll());
+    if (state == AppLifecycleState.paused || state == AppLifecycleState.detached) {
+      ApiClient.instance.setAppPaused(true);
+      NotificationService.instance.stopPolling();
+      OfflineExpenseQueue.instance.stopAutoSync();
+      OfflineOrderQueue.instance.stopAutoSync();
+    } else if (state == AppLifecycleState.resumed) {
+      ApiClient.instance.setAppPaused(false);
+      NotificationService.instance.startPolling();
+      OfflineExpenseQueue.instance.startAutoSync();
+      OfflineOrderQueue.instance.startAutoSync();
+      unawaited(ApiClient.instance.resolveBestConnection(allowSubnetScan: true, silent: true).then((route) {
+        if (route != ActiveRouteState.offline) {
+          _handleBackOnline();
         }
       }));
     }
@@ -67,6 +86,7 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    ApiClient.instance.stopNetworkMonitoring();
     NotificationService.instance.stopPolling();
     OfflineExpenseQueue.instance.stopAutoSync();
     OfflineOrderQueue.instance.stopAutoSync();

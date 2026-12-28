@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
@@ -8,6 +9,7 @@ import 'api_client.dart';
 
 class OfflineExpenseItem {
   final String localId;
+  final String operationId;
   String name;
   double amount;
   String paymentMethod; // cash | wallet | mixed
@@ -24,6 +26,7 @@ class OfflineExpenseItem {
 
   OfflineExpenseItem({
     required this.localId,
+    required this.operationId,
     required this.name,
     required this.amount,
     required this.paymentMethod,
@@ -41,6 +44,7 @@ class OfflineExpenseItem {
 
   Map<String, dynamic> toStorageMap() => {
         'localId': localId,
+        'operationId': operationId,
         'name': name,
         'amount': amount,
         'paymentMethod': paymentMethod,
@@ -57,8 +61,16 @@ class OfflineExpenseItem {
       };
 
   factory OfflineExpenseItem.fromStorageMap(Map<String, dynamic> m) {
+    final locId = (m['localId'] ?? '').toString();
+    final rawOpId = (m['operationId'] ?? '').toString().trim();
+    final resolvedOpId = rawOpId.isNotEmpty
+        ? rawOpId
+        : (locId.isNotEmpty
+            ? 'exp_$locId'
+            : 'exp_${DateTime.now().millisecondsSinceEpoch}_${Random().nextInt(900000) + 100000}');
     return OfflineExpenseItem(
-      localId: (m['localId'] ?? '').toString(),
+      localId: locId,
+      operationId: resolvedOpId,
       name: (m['name'] ?? '').toString(),
       amount: (m['amount'] is num) ? (m['amount'] as num).toDouble() : double.tryParse((m['amount'] ?? '0').toString()) ?? 0,
       paymentMethod: (m['paymentMethod'] ?? 'cash').toString(),
@@ -111,10 +123,17 @@ class OfflineExpenseQueue extends ChangeNotifier {
 
   final List<OfflineExpenseItem> _items = [];
   final Set<String> _syncingIds = {};
+  final Random _rng = Random();
   Timer? _autoSyncTimer;
   bool _initialized = false;
   bool _isSyncing = false;
   int _seq = 0;
+
+  String generateOperationId() {
+    _seq++;
+    final rand = _rng.nextInt(900000) + 100000;
+    return 'exp_${DateTime.now().millisecondsSinceEpoch}_${_seq}_$rand';
+  }
 
   List<OfflineExpenseItem> get items => List.unmodifiable(_items);
   int get pendingCount => _items.length;
@@ -124,7 +143,7 @@ class OfflineExpenseQueue extends ChangeNotifier {
   static bool isNetworkError(Object e) {
     if (e is TimeoutException || e is SocketException || e is http.ClientException) return true;
     if (e is ApiException) {
-      return e.statusCode == 0 || e.statusCode == 408 || e.statusCode >= 500;
+      return e.statusCode == 0 || e.statusCode == 408 || e.statusCode == 429 || e.statusCode >= 500;
     }
     final msg = e.toString().toLowerCase();
     return msg.contains('socket') ||
@@ -161,6 +180,7 @@ class OfflineExpenseQueue extends ChangeNotifier {
   }
 
   Future<OfflineExpenseItem> enqueue({
+    String? operationId,
     required String name,
     required double amount,
     required String paymentMethod,
@@ -172,9 +192,18 @@ class OfflineExpenseQueue extends ChangeNotifier {
     double walletAmount = 0,
     String note = '',
   }) async {
+    final opId = (operationId != null && operationId.trim().isNotEmpty)
+        ? operationId.trim()
+        : generateOperationId();
+    // Deduplicate if already enqueued with same operationId
+    final existingIdx = _items.indexWhere((e) => e.operationId == opId);
+    if (existingIdx >= 0) {
+      return _items[existingIdx];
+    }
     _seq++;
     final item = OfflineExpenseItem(
       localId: 'local_${DateTime.now().millisecondsSinceEpoch}_$_seq',
+      operationId: opId,
       name: name,
       amount: amount,
       paymentMethod: paymentMethod,
@@ -257,7 +286,7 @@ class OfflineExpenseQueue extends ChangeNotifier {
     item.lastError = null;
     notifyListeners();
     try {
-      await ApiClient.instance.post('/expenses', item.toApiPayload());
+      await ApiClient.instance.post('/expenses', item.toApiPayload(), operationId: item.operationId, bypassCircuit: true);
       _items.removeWhere((e) => e.localId == localId);
       await _persist();
       return true;
@@ -304,7 +333,7 @@ class OfflineExpenseQueue extends ChangeNotifier {
         item.lastError = null;
         notifyListeners();
         try {
-          await ApiClient.instance.post('/expenses', item.toApiPayload());
+          await ApiClient.instance.post('/expenses', item.toApiPayload(), operationId: item.operationId, bypassCircuit: true);
           _items.removeWhere((e) => e.localId == item.localId);
           synced++;
           await _persist();

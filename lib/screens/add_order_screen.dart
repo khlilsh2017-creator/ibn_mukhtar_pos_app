@@ -3740,8 +3740,8 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
       dynamic res;
       try {
         res = isEdit
-            ? await ApiClient.instance.put('/online-orders/$_editingOrderId', payload)
-            : await ApiClient.instance.post('/online-orders', payload);
+            ? await ApiClient.instance.put('/online-orders/$_editingOrderId', payload, bypassCircuit: true)
+            : await ApiClient.instance.post('/online-orders', payload, operationId: clientReqId, bypassCircuit: true);
       } catch (netErr) {
         if (!isEdit && OfflineOrderQueue.isNetworkError(netErr)) {
           final queued = await OfflineOrderQueue.instance.enqueue(

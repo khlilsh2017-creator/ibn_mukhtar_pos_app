@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
@@ -60,6 +61,23 @@ class ApiClient extends ChangeNotifier {
   // Smart Circuit Breaker: avoids 35s hangs when Internet is ON but Server/Tunnel is OFF
   DateTime? _circuitOpenUntil;
   Timer? _bgProbeTimer;
+  Timer? _lanRecoveryTimer;
+  Timer? _connDebounceTimer;
+  StreamSubscription<List<ConnectivityResult>>? _connectivitySub;
+  VoidCallback? _onBackOnlineCallback;
+  bool _isAppPaused = false;
+  bool _isOnWifi = false;
+  final Map<String, DateTime> _lastAutoScanBySubnet = {};
+  static const Duration _subnetScanCooldown = Duration(seconds: 90);
+  static const List<String> _excludedIfaceTokens = [
+    'lo',
+    'rmnet',
+    'ccmni',
+    'pdp',
+    'tun',
+    'ppp',
+    'dummy',
+  ];
   Future<int>? _activeDeltaSync;
   DateTime? _lastDeltaAttemptAt;
 
@@ -87,8 +105,9 @@ class ApiClient extends ChangeNotifier {
   }
 
   void _ensureBackgroundProbe() {
-    if (_bgProbeTimer != null) return;
+    if (_bgProbeTimer != null || _isAppPaused) return;
     _bgProbeTimer = Timer.periodic(const Duration(seconds: 15), (_) async {
+      if (_isAppPaused) return;
       if (_activeRoute != ActiveRouteState.offline && !isCircuitOpen) {
         _bgProbeTimer?.cancel();
         _bgProbeTimer = null;
@@ -99,8 +118,127 @@ class ApiClient extends ChangeNotifier {
         _circuitOpenUntil = null;
         _bgProbeTimer?.cancel();
         _bgProbeTimer = null;
+        _onBackOnlineCallback?.call();
       }
     });
+  }
+
+  void _ensureLanRecoveryTimer() {
+    if (_isAppPaused ||
+        _connectionMode != ConnectionMode.auto ||
+        _activeRoute != ActiveRouteState.tunnel) {
+      _lanRecoveryTimer?.cancel();
+      _lanRecoveryTimer = null;
+      return;
+    }
+    if (_lanRecoveryTimer != null) return;
+    _lanRecoveryTimer = Timer.periodic(const Duration(seconds: 60), (_) async {
+      if (_isAppPaused ||
+          _connectionMode != ConnectionMode.auto ||
+          _activeRoute != ActiveRouteState.tunnel) {
+        _lanRecoveryTimer?.cancel();
+        _lanRecoveryTimer = null;
+        return;
+      }
+      try {
+        final conn = await Connectivity().checkConnectivity();
+        final onWifi = conn.contains(ConnectivityResult.wifi) ||
+            conn.contains(ConnectivityResult.ethernet);
+        _isOnWifi = onWifi;
+        if (!onWifi) return;
+        final localIps = await getLocalIpv4Addresses();
+        if (localIps.isEmpty) return;
+        final sub = _subnetOfIp(localIps.first);
+        if (sub == null) return;
+        final candidates = <String>[];
+        final mapped = _subnetLanMap[sub];
+        if (mapped != null && mapped.isNotEmpty && _urlMatchesSubnet(mapped, sub)) {
+          candidates.add(mapped);
+        }
+        final normLan = _normalizeBaseUrl(_lanUrl);
+        if (normLan.isNotEmpty &&
+            _urlMatchesSubnet(normLan, sub) &&
+            !candidates.contains(normLan)) {
+          candidates.add(normLan);
+        }
+        for (final cand in candidates) {
+          if (await _quickHealthPing(cand, timeout: const Duration(milliseconds: 900))) {
+            await _rememberSubnetLan(sub, cand);
+            _circuitOpenUntil = null;
+            _setActiveRoute(ActiveRouteState.lan);
+            _lanRecoveryTimer?.cancel();
+            _lanRecoveryTimer = null;
+            return;
+          }
+        }
+      } catch (_) {}
+    });
+  }
+
+  void setAppPaused(bool paused) {
+    _isAppPaused = paused;
+    if (paused) {
+      _bgProbeTimer?.cancel();
+      _bgProbeTimer = null;
+      _lanRecoveryTimer?.cancel();
+      _lanRecoveryTimer = null;
+      _connDebounceTimer?.cancel();
+      _connDebounceTimer = null;
+    } else {
+      if (_activeRoute == ActiveRouteState.offline || isCircuitOpen) {
+        _ensureBackgroundProbe();
+      } else if (_connectionMode == ConnectionMode.auto &&
+          _activeRoute == ActiveRouteState.tunnel) {
+        _ensureLanRecoveryTimer();
+      }
+    }
+  }
+
+  void startNetworkMonitoring({VoidCallback? onBackOnline}) {
+    if (onBackOnline != null) {
+      _onBackOnlineCallback = onBackOnline;
+    }
+    _connectivitySub?.cancel();
+    _connectivitySub = Connectivity().onConnectivityChanged.listen((results) {
+      final hasNet = results.any((r) => r != ConnectivityResult.none);
+      final onWifi = results.contains(ConnectivityResult.wifi) ||
+          results.contains(ConnectivityResult.ethernet);
+      _isOnWifi = onWifi;
+
+      if (!hasNet) {
+        _connDebounceTimer?.cancel();
+        _lanRecoveryTimer?.cancel();
+        _lanRecoveryTimer = null;
+        _setActiveRoute(ActiveRouteState.offline);
+        return;
+      }
+
+      if (_isAppPaused) return;
+      _connDebounceTimer?.cancel();
+      _connDebounceTimer = Timer(const Duration(milliseconds: 550), () async {
+        if (_isAppPaused) return;
+        _circuitOpenUntil = null;
+        final route = await resolveBestConnection(
+          allowSubnetScan: onWifi,
+          silent: true,
+        );
+        if (route != ActiveRouteState.offline) {
+          _onBackOnlineCallback?.call();
+        }
+      });
+    });
+    _ensureLanRecoveryTimer();
+  }
+
+  void stopNetworkMonitoring() {
+    _connectivitySub?.cancel();
+    _connectivitySub = null;
+    _connDebounceTimer?.cancel();
+    _connDebounceTimer = null;
+    _lanRecoveryTimer?.cancel();
+    _lanRecoveryTimer = null;
+    _bgProbeTimer?.cancel();
+    _bgProbeTimer = null;
   }
   final Map<String, String> _subnetLanMap = {};
 
@@ -191,6 +329,11 @@ class ApiClient extends ChangeNotifier {
     return '${parts[0]}.${parts[1]}.${parts[2]}';
   }
 
+  static bool _urlMatchesSubnet(String url, String subnet) {
+    final host = Uri.tryParse(_normalizeBaseUrl(url))?.host ?? '';
+    return host.startsWith('$subnet.');
+  }
+
   Future<void> init() async {
     final prefs = await SharedPreferences.getInstance();
     final savedTunnel = prefs.getString(_keyTunnelUrl);
@@ -245,7 +388,8 @@ class ApiClient extends ChangeNotifier {
     allowBelowCost = prefs.getBool(_keyAllowBelowCost) ?? false;
   }
 
-  /// Returns the device's current private IPv4 addresses (e.g. Wi-Fi LAN interfaces).
+  /// Returns the device's current private Wi-Fi/Ethernet IPv4 addresses,
+  /// excluding cellular (CGNAT), VPN, tunnel, loopback, and dummy interfaces.
   Future<List<String>> getLocalIpv4Addresses() async {
     final ips = <String>[];
     try {
@@ -254,6 +398,10 @@ class ApiClient extends ChangeNotifier {
         includeLoopback: false,
       );
       for (final iface in interfaces) {
+        final name = iface.name.toLowerCase();
+        if (_excludedIfaceTokens.any((tok) => name.contains(tok))) {
+          continue;
+        }
         for (final addr in iface.addresses) {
           final ip = addr.address.trim();
           if (_isPrivateLanIp(ip) && !ips.contains(ip)) {
@@ -265,6 +413,8 @@ class ApiClient extends ChangeNotifier {
     return ips;
   }
 
+  /// Verifies that the endpoint is genuinely the Ibn Al-Mukhtar POS backend
+  /// by checking HTTP 2xx AND JSON payload `{"status": "ok"}` (and `database == "ok"` if present).
   Future<bool> _quickHealthPing(String baseUrl, {Duration timeout = const Duration(milliseconds: 1300)}) async {
     final clean = _normalizeBaseUrl(baseUrl);
     if (clean.isEmpty) return false;
@@ -272,7 +422,16 @@ class ApiClient extends ChangeNotifier {
       final res = await _http
           .get(Uri.parse('$clean/healthz'), headers: _headers(withAuth: false))
           .timeout(timeout);
-      return res.statusCode >= 200 && res.statusCode < 300;
+      if (res.statusCode < 200 || res.statusCode >= 300) return false;
+      final decoded = _tryDecode(res.body);
+      if (decoded is! Map) return false;
+      final status = (decoded['status'] ?? '').toString().trim().toLowerCase();
+      if (status != 'ok') return false;
+      if (decoded.containsKey('database') && decoded['database'] != null) {
+        final db = decoded['database'].toString().trim().toLowerCase();
+        if (db != 'ok') return false;
+      }
+      return true;
     } catch (_) {
       return false;
     }
@@ -305,18 +464,16 @@ class ApiClient extends ChangeNotifier {
       // Check remembered subnet host & configured LAN host first for instant hit
       final priorityIps = <String>[];
       final remembered = _subnetLanMap[subnet];
-      if (remembered != null) {
-        try {
-          final host = Uri.parse(remembered).host;
-          if (host.startsWith('$subnet.')) priorityIps.add(host);
-        } catch (_) {}
+      if (remembered != null && _urlMatchesSubnet(remembered, subnet)) {
+        final host = Uri.tryParse(_normalizeBaseUrl(remembered))?.host ?? '';
+        if (host.isNotEmpty) priorityIps.add(host);
       }
-      try {
-        final cfgHost = Uri.parse(_normalizeBaseUrl(_lanUrl)).host;
-        if (cfgHost.startsWith('$subnet.') && !priorityIps.contains(cfgHost)) {
+      if (_urlMatchesSubnet(_lanUrl, subnet)) {
+        final cfgHost = Uri.tryParse(_normalizeBaseUrl(_lanUrl))?.host ?? '';
+        if (cfgHost.isNotEmpty && !priorityIps.contains(cfgHost)) {
           priorityIps.add(cfgHost);
         }
-      } catch (_) {}
+      }
 
       final allCandidates = <String>[
         ...priorityIps,
@@ -416,7 +573,8 @@ class ApiClient extends ChangeNotifier {
             return _activeRoute;
           }
         }
-        if (allowSubnetScan && _currentSubnet != null) {
+        if (allowSubnetScan && _currentSubnet != null && _canAutoScanSubnet(_currentSubnet!)) {
+          _lastAutoScanBySubnet[_currentSubnet!] = DateTime.now();
           final discovered = await discoverLanServers();
           if (discovered.isNotEmpty) {
             _setActiveRoute(ActiveRouteState.lan);
@@ -428,24 +586,36 @@ class ApiClient extends ChangeNotifier {
       }
 
       // ---- ConnectionMode.auto ----
-      // 1. If connected to a private Wi-Fi subnet, try LAN candidates first
+      Future<bool>? parallelTunnelCheck;
+
+      // 1. If connected to a private Wi-Fi subnet, try matching LAN candidates first
       if (_currentSubnet != null) {
+        final sub = _currentSubnet!;
         final candidates = <String>[];
-        final mapped = _subnetLanMap[_currentSubnet!];
-        if (mapped != null && mapped.isNotEmpty) candidates.add(mapped);
+        final mapped = _subnetLanMap[sub];
+        if (mapped != null && mapped.isNotEmpty && _urlMatchesSubnet(mapped, sub)) {
+          candidates.add(mapped);
+        }
         final normLan = _normalizeBaseUrl(_lanUrl);
-        if (normLan.isNotEmpty && !candidates.contains(normLan)) candidates.add(normLan);
+        if (normLan.isNotEmpty &&
+            _urlMatchesSubnet(normLan, sub) &&
+            !candidates.contains(normLan)) {
+          candidates.add(normLan);
+        }
 
         for (final cand in candidates) {
           if (await _quickHealthPing(cand, timeout: const Duration(milliseconds: 1200))) {
-            await _rememberSubnetLan(_currentSubnet!, cand);
+            await _rememberSubnetLan(sub, cand);
             _setActiveRoute(ActiveRouteState.lan);
             return _activeRoute;
           }
         }
 
-        // If on Wi-Fi and configured LAN didn't respond (e.g. IP or router changed), scan subnet
-        if (allowSubnetScan) {
+        // If on Wi-Fi and known LAN didn't respond, scan subnet (respecting 90s cooldown)
+        // in PARALLEL with checking Cloudflare Tunnel for instant fallback.
+        if (allowSubnetScan && _canAutoScanSubnet(sub)) {
+          _lastAutoScanBySubnet[sub] = DateTime.now();
+          parallelTunnelCheck = _quickHealthPing(_tunnelUrl, timeout: const Duration(seconds: 4));
           final discovered = await discoverLanServers();
           if (discovered.isNotEmpty) {
             _setActiveRoute(ActiveRouteState.lan);
@@ -454,8 +624,11 @@ class ApiClient extends ChangeNotifier {
         }
       }
 
-      // 2. Fallback to Cloudflare Tunnel
-      if (await _quickHealthPing(_tunnelUrl, timeout: const Duration(seconds: 4))) {
+      // 2. Fallback to Cloudflare Tunnel (reuses parallel result if already running)
+      final tunnelOk = parallelTunnelCheck != null
+          ? await parallelTunnelCheck
+          : await _quickHealthPing(_tunnelUrl, timeout: const Duration(seconds: 4));
+      if (tunnelOk) {
         _setActiveRoute(ActiveRouteState.tunnel);
         return _activeRoute;
       }
@@ -468,9 +641,22 @@ class ApiClient extends ChangeNotifier {
     }
   }
 
+  bool _canAutoScanSubnet(String subnet) {
+    final last = _lastAutoScanBySubnet[subnet];
+    if (last == null) return true;
+    return DateTime.now().difference(last) >= _subnetScanCooldown;
+  }
+
   void _setActiveRoute(ActiveRouteState next) {
-    if (_activeRoute != next) {
-      _activeRoute = next;
+    final changed = _activeRoute != next;
+    _activeRoute = next;
+    if (next == ActiveRouteState.tunnel && _connectionMode == ConnectionMode.auto) {
+      _ensureLanRecoveryTimer();
+    } else {
+      _lanRecoveryTimer?.cancel();
+      _lanRecoveryTimer = null;
+    }
+    if (changed) {
       notifyListeners();
     }
   }
@@ -604,7 +790,7 @@ class ApiClient extends ChangeNotifier {
     return null;
   }
 
-  Map<String, String> _headers({bool withAuth = true}) {
+  Map<String, String> _headers({bool withAuth = true, String? operationId}) {
     final h = <String, String>{
       'Content-Type': 'application/json; charset=utf-8',
       'Accept': 'application/json',
@@ -613,6 +799,9 @@ class ApiClient extends ChangeNotifier {
     };
     if (withAuth && _token != null && _token!.isNotEmpty) {
       h['Authorization'] = 'Bearer $_token';
+    }
+    if (operationId != null && operationId.trim().isNotEmpty) {
+      h['X-Offline-Operation-Id'] = operationId.trim();
     }
     return h;
   }
@@ -655,7 +844,7 @@ class ApiClient extends ChangeNotifier {
   }
 
   Future<Map<String, dynamic>> login(String username, String password) async {
-    final res = await post('/auth/login', {'username': username.trim(), 'password': password}, withAuth: false);
+    final res = await post('/auth/login', {'username': username.trim(), 'password': password}, withAuth: false, bypassCircuit: true);
     final token = (res['token'] ?? '').toString();
     final user = (res['user'] is Map<String, dynamic>)
         ? (res['user'] as Map<String, dynamic>)
@@ -697,6 +886,7 @@ class ApiClient extends ChangeNotifier {
           if (!switchedToTunnel && _connectionMode == ConnectionMode.auto && isLanBase) {
             switchedToTunnel = true;
             currentBase = _normalizeBaseUrl(_tunnelUrl);
+            attempt = -1;
             continue;
           }
           if (attempt < retries) {
@@ -714,6 +904,7 @@ class ApiClient extends ChangeNotifier {
         if (!switchedToTunnel && _connectionMode == ConnectionMode.auto && currentBase == _normalizeBaseUrl(_lanUrl)) {
           switchedToTunnel = true;
           currentBase = _normalizeBaseUrl(_tunnelUrl);
+          attempt = -1;
           continue;
         }
         if (attempt < retries) {
@@ -727,6 +918,7 @@ class ApiClient extends ChangeNotifier {
         if (!switchedToTunnel && _connectionMode == ConnectionMode.auto && currentBase == _normalizeBaseUrl(_lanUrl)) {
           switchedToTunnel = true;
           currentBase = _normalizeBaseUrl(_tunnelUrl);
+          attempt = -1;
           continue;
         }
         if (attempt < retries) {
@@ -740,6 +932,7 @@ class ApiClient extends ChangeNotifier {
         if (!switchedToTunnel && _connectionMode == ConnectionMode.auto && currentBase == _normalizeBaseUrl(_lanUrl)) {
           switchedToTunnel = true;
           currentBase = _normalizeBaseUrl(_tunnelUrl);
+          attempt = -1;
           continue;
         }
         if (attempt < retries) {
@@ -909,8 +1102,14 @@ class ApiClient extends ChangeNotifier {
     return extractList(res);
   }
 
-  Future<dynamic> post(String path, Map<String, dynamic> body, {bool withAuth = true}) async {
-    if (isCircuitOpen) {
+  Future<dynamic> post(
+    String path,
+    Map<String, dynamic> body, {
+    bool withAuth = true,
+    String? operationId,
+    bool bypassCircuit = false,
+  }) async {
+    if (!bypassCircuit && isCircuitOpen) {
       throw ApiException(503, 'الخادم غير متصل حالياً — يتم الحفظ بالوضع المحلي');
     }
 
@@ -920,7 +1119,11 @@ class ApiClient extends ChangeNotifier {
       final isLanBase = currentBase == _normalizeBaseUrl(_lanUrl);
       try {
         final res = await _http
-            .post(uri, headers: _headers(withAuth: withAuth), body: jsonEncode(body))
+            .post(
+              uri,
+              headers: _headers(withAuth: withAuth, operationId: operationId),
+              body: jsonEncode(body),
+            )
             .timeout(Duration(seconds: isLanBase ? 12 : 16));
 
         if (_isServerDownStatus(res.statusCode)) {
@@ -954,8 +1157,13 @@ class ApiClient extends ChangeNotifier {
     throw ApiException(0, 'تعذر الاتصال بالخادم');
   }
 
-  Future<dynamic> put(String path, Map<String, dynamic> body) async {
-    if (isCircuitOpen) {
+  Future<dynamic> put(
+    String path,
+    Map<String, dynamic> body, {
+    String? operationId,
+    bool bypassCircuit = false,
+  }) async {
+    if (!bypassCircuit && isCircuitOpen) {
       throw ApiException(503, 'الخادم غير متصل حالياً — يتم الحفظ بالوضع المحلي');
     }
 
@@ -965,7 +1173,11 @@ class ApiClient extends ChangeNotifier {
       final isLanBase = currentBase == _normalizeBaseUrl(_lanUrl);
       try {
         final res = await _http
-            .put(uri, headers: _headers(), body: jsonEncode(body))
+            .put(
+              uri,
+              headers: _headers(operationId: operationId),
+              body: jsonEncode(body),
+            )
             .timeout(Duration(seconds: isLanBase ? 12 : 16));
 
         if (_isServerDownStatus(res.statusCode)) {

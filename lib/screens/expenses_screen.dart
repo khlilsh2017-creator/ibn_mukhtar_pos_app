@@ -606,6 +606,9 @@ class _ExpensesScreenState extends State<ExpensesScreen> {
                               }
 
                               setSheetState(() => saving = true);
+                              final expOpId = !isEditServer
+                                  ? OfflineExpenseQueue.instance.generateOperationId()
+                                  : null;
                               try {
                                 final body = <String, dynamic>{
                                   'name': name,
@@ -621,9 +624,14 @@ class _ExpensesScreenState extends State<ExpensesScreen> {
                                   'note': noteCtrl.text.trim(),
                                 };
                                 if (isEditServer && editId > 0) {
-                                  await ApiClient.instance.put('/expenses/$editId', body);
+                                  await ApiClient.instance.put('/expenses/$editId', body, bypassCircuit: true);
                                 } else {
-                                  await ApiClient.instance.post('/expenses', body);
+                                  await ApiClient.instance.post(
+                                    '/expenses',
+                                    body,
+                                    operationId: expOpId,
+                                    bypassCircuit: true,
+                                  );
                                 }
                                 if (!ctx.mounted) return;
                                 Navigator.pop(ctx);
@@ -638,6 +646,7 @@ class _ExpensesScreenState extends State<ExpensesScreen> {
                                 // Automatic offline fallback ONLY for new expenses on network/timeout error
                                 if (!isEditServer && OfflineExpenseQueue.isNetworkError(e)) {
                                   await OfflineExpenseQueue.instance.enqueue(
+                                    operationId: expOpId,
                                     name: name,
                                     amount: amount,
                                     paymentMethod: paymentMethod,
