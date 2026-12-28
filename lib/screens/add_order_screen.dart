@@ -12,6 +12,7 @@ import '../core/offline_order_queue.dart';
 import '../core/pdf_invoice_service.dart';
 import '../widgets/barcode_scanner_sheet.dart';
 import '../widgets/notifications_sheet.dart';
+import '../widgets/image_annotator_dialog.dart';
 import 'server_settings_screen.dart';
 
 class _OrderLine {
@@ -171,7 +172,6 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
   final _prepaidWalletCtrl = TextEditingController(text: '0');
   final _remainingCashCtrl = TextEditingController(text: '0');
   final _notesCtrl = TextEditingController();
-  final _driverNotesCtrl = TextEditingController();
 
   _SelectedCustomer? _customer;
   int? _editingOrderId;
@@ -228,7 +228,6 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
     _prepaidWalletCtrl.dispose();
     _remainingCashCtrl.dispose();
     _notesCtrl.dispose();
-    _driverNotesCtrl.dispose();
     super.dispose();
   }
 
@@ -430,7 +429,16 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
     }
   }
 
-  void _openImagePreviewDialog(String rawImg) {
+  Future<void> _annotateOrderImage(int index) async {
+    if (index < 0 || index >= _orderImages.length) return;
+    final annotated = await ImageAnnotatorDialog.open(context, _orderImages[index]);
+    if (annotated != null && annotated.isNotEmpty && mounted && index < _orderImages.length) {
+      setState(() => _orderImages[index] = annotated);
+      _scheduleAutoDraft();
+    }
+  }
+
+  void _openImagePreviewDialog(String rawImg, {int? orderImageIndex}) {
     final s = rawImg.trim();
     if (s.isEmpty) return;
     Widget imgWidget;
@@ -466,6 +474,24 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                 ),
               ),
             ),
+            if (orderImageIndex != null)
+              Positioned(
+                top: 8,
+                right: 8,
+                child: ElevatedButton.icon(
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: AppTheme.primary,
+                    foregroundColor: Colors.white,
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                  ),
+                  icon: const Icon(Icons.edit, size: 16),
+                  label: const Text('رسم وتحديد', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700)),
+                  onPressed: () {
+                    Navigator.pop(ctx);
+                    _annotateOrderImage(orderImageIndex);
+                  },
+                ),
+              ),
           ],
         ),
       ),
@@ -1073,7 +1099,7 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
       'driver_id': _driverId,
       'currency_id': _currencyId,
       'notes': _notesCtrl.text,
-      'driver_notes': _driverNotesCtrl.text,
+      'driver_notes': '',
       'order_images': List<String>.from(_orderImages),
       'total': _grandTotalBase,
     };
@@ -1140,8 +1166,9 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
       _walletId = d['wallet_id'] != null ? Fmt.toInt(d['wallet_id']) : _walletId;
       _driverId = d['driver_id'] != null ? Fmt.toInt(d['driver_id']) : null;
       _currencyId = d['currency_id'] != null ? Fmt.toInt(d['currency_id']) : _currencyId;
-      _notesCtrl.text = (d['notes'] ?? '').toString();
-      _driverNotesCtrl.text = (d['driver_notes'] ?? '').toString();
+      final dNote = (d['notes'] ?? '').toString().trim();
+      final dDrv = (d['driver_notes'] ?? '').toString().trim();
+      _notesCtrl.text = (dNote.isNotEmpty && dDrv.isNotEmpty) ? '$dNote\n$dDrv' : (dNote.isNotEmpty ? dNote : dDrv);
       _orderImages
         ..clear()
         ..addAll(_parseOrderImagesList(d['order_images']));
@@ -2355,8 +2382,9 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
 
         final drvRaw = ord['assigned_driver_id'] ?? ord['driver_id'];
         _driverId = drvRaw != null ? Fmt.toInt(drvRaw) : null;
-        _notesCtrl.text = split['order'] ?? '';
-        _driverNotesCtrl.text = split['driver'] ?? '';
+        final oNote = (split['order'] ?? '').trim();
+        final dNote = (split['driver'] ?? '').trim();
+        _notesCtrl.text = (oNote.isNotEmpty && dNote.isNotEmpty) ? '$oNote\n$dNote' : (oNote.isNotEmpty ? oNote : dNote);
         _orderImages
           ..clear()
           ..addAll(_parseOrderImagesList(ord['order_images']));
@@ -2567,11 +2595,7 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
 
   // ---- Submit Order (Normal with Warnings vs Quick Save) ----
   String _composeCombinedNotes() {
-    final orderNote = _notesCtrl.text.trim();
-    final driverNote = _driverNotesCtrl.text.trim();
-    if (orderNote.isNotEmpty && driverNote.isNotEmpty) return '$orderNote\n[ملاحظة المندوب]: $driverNote';
-    if (driverNote.isNotEmpty) return '[ملاحظة المندوب]: $driverNote';
-    return orderNote;
+    return _notesCtrl.text.trim();
   }
 
   void _resetForm({bool showToast = true}) {
@@ -2587,7 +2611,6 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
       _prepaidWalletCtrl.text = '0';
       _remainingCashCtrl.text = '0';
       _notesCtrl.clear();
-      _driverNotesCtrl.clear();
       _searchCtrl.clear();
       _paymentMethod = 'عند الاستلام';
       _deliveryFeePayment = 'مع الطلب';
@@ -2692,7 +2715,7 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
           currencyCode: _orderCurrCode,
           exchangeRate: _orderRate,
           notes: _notesCtrl.text.trim(),
-          driverNotes: _driverNotesCtrl.text.trim(),
+          driverNotes: '',
           orderImages: List<String>.from(_orderImages),
           grossSubtotalBase: _grossSubtotalBase,
           orderDiscountBase: _orderDiscountBase,
@@ -2766,7 +2789,7 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
             currencyCode: _orderCurrCode,
             exchangeRate: _orderRate,
             notes: _notesCtrl.text.trim(),
-            driverNotes: _driverNotesCtrl.text.trim(),
+            driverNotes: '',
             orderImages: List<String>.from(_orderImages),
             grossSubtotalBase: _grossSubtotalBase,
             orderDiscountBase: _orderDiscountBase,
@@ -2848,7 +2871,7 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
       final snapDelivery = _deliveryFeeBase;
       final snapTotal = _grandTotalBase;
       final snapOrderNote = _notesCtrl.text.trim();
-      final snapDriverNote = _driverNotesCtrl.text.trim();
+      const snapDriverNote = '';
       final snapAddr = '${cust.governorate} - ${cust.address}';
       final snapPay = _paymentMethod;
       final snapDelType = cust.deliveryType;
@@ -3063,8 +3086,9 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
       _prepaidWalletCtrl.text = item.prepaidWalletAmount > 0 ? item.prepaidWalletAmount.toStringAsFixed(2) : '0';
       _remainingCashCtrl.text = item.prepaidCashAmount > 0 ? item.prepaidCashAmount.toStringAsFixed(2) : '0';
       _driverId = item.driverId;
-      _notesCtrl.text = item.notes;
-      _driverNotesCtrl.text = item.driverNotes;
+      final qNote = item.notes.trim();
+      final qDrv = item.driverNotes.trim();
+      _notesCtrl.text = (qNote.isNotEmpty && qDrv.isNotEmpty) ? '$qNote\n$qDrv' : (qNote.isNotEmpty ? qNote : qDrv);
       _orderImages
         ..clear()
         ..addAll(item.orderImages);
@@ -4026,21 +4050,13 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                               const SizedBox(height: 8),
                               TextField(
                                 controller: _notesCtrl,
-                                maxLines: 2,
+                                maxLines: 3,
+                                minLines: 2,
                                 decoration: const InputDecoration(
-                                  labelText: 'ملاحظة على الطلب كله',
+                                  labelText: 'ملاحظات الطلب',
+                                  hintText: 'اكتب أي ملاحظة على الطلب أو التوصيل...',
                                   isDense: true,
-                                  prefixIcon: Icon(Icons.description_outlined, size: 19),
-                                ),
-                              ),
-                              const SizedBox(height: 8),
-                              TextField(
-                                controller: _driverNotesCtrl,
-                                maxLines: 2,
-                                decoration: const InputDecoration(
-                                  labelText: 'ملاحظة للمندوب',
-                                  isDense: true,
-                                  prefixIcon: Icon(Icons.delivery_dining, size: 19, color: AppTheme.primary),
+                                  prefixIcon: Icon(Icons.notes_rounded, size: 19, color: AppTheme.primary),
                                 ),
                               ),
                               const SizedBox(height: 10),
@@ -4110,7 +4126,7 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                                               children: [
                                                 InkWell(
                                                   borderRadius: BorderRadius.circular(10),
-                                                  onTap: () => _openImagePreviewDialog(img),
+                                                  onTap: () => _openImagePreviewDialog(img, orderImageIndex: idx),
                                                   child: _buildProductImageWidget(img, size: 70),
                                                 ),
                                                 Positioned(
@@ -4128,6 +4144,22 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                                                         shape: BoxShape.circle,
                                                       ),
                                                       child: const Icon(Icons.close, size: 14, color: Colors.white),
+                                                    ),
+                                                  ),
+                                                ),
+                                                Positioned(
+                                                  bottom: -2,
+                                                  right: -2,
+                                                  child: InkWell(
+                                                    onTap: () => _annotateOrderImage(idx),
+                                                    child: Container(
+                                                      padding: const EdgeInsets.all(4),
+                                                      decoration: BoxDecoration(
+                                                        color: AppTheme.primary,
+                                                        shape: BoxShape.circle,
+                                                        border: Border.all(color: Colors.white, width: 1.5),
+                                                      ),
+                                                      child: const Icon(Icons.edit, size: 12, color: Colors.white),
                                                     ),
                                                   ),
                                                 ),
