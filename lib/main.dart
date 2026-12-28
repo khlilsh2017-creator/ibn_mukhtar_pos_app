@@ -4,6 +4,7 @@ import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'core/api_client.dart';
+import 'core/local_store.dart';
 import 'core/app_theme.dart';
 import 'core/notification_service.dart';
 import 'core/offline_expense_queue.dart';
@@ -19,11 +20,17 @@ Future<void> main() async {
   } catch (_) {}
   await ThemeController.instance.init();
   await ApiClient.instance.init();
+  await LocalDataStore.instance.init();
   await NotificationService.instance.init();
   await OfflineExpenseQueue.instance.init();
   await OfflineOrderQueue.instance.init();
   // Auto-resolve LAN vs Cloudflare Tunnel in background without delaying launch
-  unawaited(ApiClient.instance.resolveBestConnection(allowSubnetScan: true, silent: true));
+  unawaited(() async {
+    await ApiClient.instance.resolveBestConnection(allowSubnetScan: true, silent: true);
+    if (ApiClient.instance.isLoggedIn && !ApiClient.instance.isOffline) {
+      await ApiClient.instance.syncCatalogDelta(silent: true);
+    }
+  }());
   runApp(const IbnMukhtarPosApp());
 }
 

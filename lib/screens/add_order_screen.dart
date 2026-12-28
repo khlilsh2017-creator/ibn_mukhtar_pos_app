@@ -8,6 +8,7 @@ import 'package:image_picker/image_picker.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:permission_handler/permission_handler.dart';
 import '../core/api_client.dart';
+import '../core/local_store.dart';
 import '../core/app_theme.dart';
 import '../core/formatters.dart';
 import '../core/offline_order_queue.dart';
@@ -2393,22 +2394,46 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
     String? errorMsg;
 
     Future<void> fetchOrders(BuildContext sheetCtx, StateSetter setSheetState) async {
-      if (sheetCtx.mounted) {
+      final store = LocalDataStore.instance;
+      final q = searchCtrl.text.trim().toLowerCase();
+      List<Map<String, dynamic>> filterCached() {
+        final base = store.recentOrders;
+        if (q.isEmpty) return base.take(30).toList();
+        return base.where((o) {
+          final hay = '${o['id'] ?? ''} ${o['order_number'] ?? ''} ${o['customer_name'] ?? ''} ${o['customer_phone'] ?? ''}'.toLowerCase();
+          return hay.contains(q);
+        }).take(30).toList();
+      }
+
+      final cached = filterCached();
+      if (cached.isNotEmpty && sheetCtx.mounted) {
+        setSheetState(() {
+          orders = cached;
+          loading = false;
+          errorMsg = null;
+        });
+      } else if (sheetCtx.mounted) {
         setSheetState(() {
           loading = true;
           errorMsg = null;
         });
       }
+
       try {
-        final q = searchCtrl.text.trim();
+        final rawQ = searchCtrl.text.trim();
         final res = await ApiClient.instance.get('/online-orders', query: {
           'page': 1,
-          'limit': 25,
-          if (q.isNotEmpty) 'search': q,
+          'limit': 30,
+          if (rawQ.isNotEmpty) 'search': rawQ,
         });
-        orders = ApiClient.extractList(res, ['orders', 'data', 'rows', 'items']);
+        final fresh = ApiClient.extractList(res, ['orders', 'data', 'rows', 'items']);
+        orders = fresh;
+        if (rawQ.isEmpty && fresh.isNotEmpty) {
+          unawaited(store.saveRecentOrders(fresh));
+        }
+        errorMsg = null;
       } catch (e) {
-        errorMsg = e.toString();
+        if (orders.isEmpty) errorMsg = e.toString();
       }
       if (sheetCtx.mounted) {
         setSheetState(() => loading = false);

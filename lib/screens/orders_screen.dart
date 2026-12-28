@@ -1,6 +1,8 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../core/api_client.dart';
+import '../core/local_store.dart';
 import '../core/app_theme.dart';
 import '../core/formatters.dart';
 import '../core/pdf_invoice_service.dart';
@@ -46,9 +48,36 @@ class _OrdersScreenState extends State<OrdersScreen> {
     super.dispose();
   }
 
+  List<Map<String, dynamic>> _filterLocalOrders(List<Map<String, dynamic>> src) {
+    final q = _searchCtrl.text.trim().toLowerCase();
+    return src.where((o) {
+      if (_statusFilter.isNotEmpty && (o['status'] ?? '').toString() != _statusFilter) return false;
+      if (_driverFilter != null && Fmt.toInt(o['driver_id']) != _driverFilter) return false;
+      if (q.isNotEmpty) {
+        final hay = '${o['id'] ?? ''} ${o['order_number'] ?? ''} ${o['customer_name'] ?? ''} ${o['customer_phone'] ?? ''} ${o['address'] ?? ''}'.toLowerCase();
+        if (!hay.contains(q)) return false;
+      }
+      return true;
+    }).toList();
+  }
+
   Future<void> _loadOrders() async {
-    setState(() => _loading = true);
+    final store = LocalDataStore.instance;
+    final hasCached = store.recentOrders.isNotEmpty;
+    if (hasCached && mounted) {
+      setState(() {
+        _orders = _filterLocalOrders(store.recentOrders);
+        if (_drivers.isEmpty && store.drivers.isNotEmpty) {
+          _drivers = List<Map<String, dynamic>>.from(store.drivers);
+        }
+        _loading = false;
+      });
+    } else if (mounted) {
+      setState(() => _loading = true);
+    }
+
     final api = ApiClient.instance;
+    final isUnfiltered = _statusFilter.isEmpty && _driverFilter == null && _searchCtrl.text.trim().isEmpty;
     try {
       final res = await Future.wait([
         api.get('/online-orders', query: {
@@ -60,16 +89,29 @@ class _OrdersScreenState extends State<OrdersScreen> {
         }),
         if (_drivers.isEmpty) api.get('/drivers').catchError((_) => []) else Future.value(_drivers),
       ]);
+      final freshOrders = ApiClient.extractList(res[0]);
+      final freshDrivers = _drivers.isEmpty ? ApiClient.extractList(res[1]) : _drivers;
+      if (isUnfiltered && freshOrders.isNotEmpty) {
+        unawaited(store.saveRecentOrders(freshOrders));
+      }
+      if (freshDrivers.isNotEmpty) {
+        unawaited(store.saveDrivers(freshDrivers));
+      }
       if (!mounted) return;
       setState(() {
-        _orders = ApiClient.extractList(res[0]);
-        if (_drivers.isEmpty) _drivers = ApiClient.extractList(res[1]);
+        _orders = freshOrders;
+        _drivers = freshDrivers;
         _loading = false;
       });
     } catch (e) {
       if (!mounted) return;
-      setState(() => _loading = false);
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('فشل تحميل الطلبات: $e')));
+      setState(() {
+        if (hasCached) _orders = _filterLocalOrders(store.recentOrders);
+        _loading = false;
+      });
+      if (!hasCached) {
+        QuickToast.show(context, 'تعذر تحميل الطلبات: الخادم غير متصل', isError: true);
+      }
     }
   }
 

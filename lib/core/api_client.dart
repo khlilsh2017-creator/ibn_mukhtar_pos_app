@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
+import 'local_store.dart';
 
 enum ConnectionMode { auto, lan, tunnel }
 
@@ -55,6 +56,52 @@ class ApiClient extends ChangeNotifier {
   final http.Client _http = http.Client();
   final Map<String, dynamic> _memCache = {};
   final Map<String, int> _cacheTimestamps = {};
+
+  // Smart Circuit Breaker: avoids 35s hangs when Internet is ON but Server/Tunnel is OFF
+  DateTime? _circuitOpenUntil;
+  Timer? _bgProbeTimer;
+  Future<int>? _activeDeltaSync;
+  DateTime? _lastDeltaAttemptAt;
+
+  bool get isCircuitOpen =>
+      _circuitOpenUntil != null && DateTime.now().isBefore(_circuitOpenUntil!);
+
+  static bool _isServerDownStatus(int code) {
+    return code == 502 ||
+        code == 503 ||
+        code == 504 ||
+        (code >= 520 && code <= 530);
+  }
+
+  void _tripCircuitBreaker() {
+    _circuitOpenUntil = DateTime.now().add(const Duration(seconds: 20));
+    _setActiveRoute(ActiveRouteState.offline);
+    _ensureBackgroundProbe();
+  }
+
+  void _resetCircuitBreaker(String baseUsed) {
+    _circuitOpenUntil = null;
+    _bgProbeTimer?.cancel();
+    _bgProbeTimer = null;
+    _markOnlineFromBase(baseUsed);
+  }
+
+  void _ensureBackgroundProbe() {
+    if (_bgProbeTimer != null) return;
+    _bgProbeTimer = Timer.periodic(const Duration(seconds: 15), (_) async {
+      if (_activeRoute != ActiveRouteState.offline && !isCircuitOpen) {
+        _bgProbeTimer?.cancel();
+        _bgProbeTimer = null;
+        return;
+      }
+      await resolveBestConnection(allowSubnetScan: false, silent: true);
+      if (_activeRoute != ActiveRouteState.offline) {
+        _circuitOpenUntil = null;
+        _bgProbeTimer?.cancel();
+        _bgProbeTimer = null;
+      }
+    });
+  }
   final Map<String, String> _subnetLanMap = {};
 
   static const String defaultTunnelUrl = 'https://cashier.ibnalmukhtar.com';
@@ -627,9 +674,14 @@ class ApiClient extends ChangeNotifier {
     String path, {
     Map<String, dynamic>? query,
     bool withAuth = true,
-    Duration timeout = const Duration(seconds: 40),
-    int retries = 2,
+    Duration timeout = const Duration(seconds: 25),
+    int retries = 1,
+    bool bypassCircuit = false,
   }) async {
+    if (!bypassCircuit && isCircuitOpen) {
+      throw ApiException(503, 'الخادم غير متصل حالياً — يتم العمل بالوضع المحلي');
+    }
+
     String currentBase = activeBaseUrl;
     bool switchedToTunnel = false;
     Object? lastErr;
@@ -637,174 +689,212 @@ class ApiClient extends ChangeNotifier {
     for (int attempt = 0; attempt <= retries; attempt++) {
       final uri = _buildUri(path, query, currentBase);
       try {
-        final effectiveTimeout = (currentBase == _normalizeBaseUrl(_lanUrl) && _connectionMode == ConnectionMode.auto)
-            ? const Duration(seconds: 5)
-            : timeout;
+        final isLanBase = currentBase == _normalizeBaseUrl(_lanUrl);
+        final effectiveTimeout = isLanBase ? const Duration(seconds: 16) : timeout;
         final res = await _http.get(uri, headers: _headers(withAuth: withAuth)).timeout(effectiveTimeout);
-        if ((res.statusCode == 502 || res.statusCode == 503 || res.statusCode == 504) && attempt < retries) {
-          await Future.delayed(Duration(milliseconds: 600 * (attempt + 1)));
-          continue;
+
+        if (_isServerDownStatus(res.statusCode)) {
+          if (!switchedToTunnel && _connectionMode == ConnectionMode.auto && isLanBase) {
+            switchedToTunnel = true;
+            currentBase = _normalizeBaseUrl(_tunnelUrl);
+            continue;
+          }
+          if (attempt < retries) {
+            await Future.delayed(Duration(milliseconds: 450 * (attempt + 1)));
+            continue;
+          }
+          _tripCircuitBreaker();
+          throw ApiException(res.statusCode, 'الخادم غير متاح حالياً (${res.statusCode})');
         }
-        _markOnlineFromBase(currentBase);
+
+        _resetCircuitBreaker(currentBase);
         return _handleResponse(res);
       } on TimeoutException catch (e) {
         lastErr = e;
         if (!switchedToTunnel && _connectionMode == ConnectionMode.auto && currentBase == _normalizeBaseUrl(_lanUrl)) {
           switchedToTunnel = true;
           currentBase = _normalizeBaseUrl(_tunnelUrl);
-          _setActiveRoute(ActiveRouteState.tunnel);
           continue;
         }
         if (attempt < retries) {
-          await Future.delayed(Duration(milliseconds: 600 * (attempt + 1)));
+          await Future.delayed(Duration(milliseconds: 450 * (attempt + 1)));
           continue;
         }
-        _setActiveRoute(ActiveRouteState.offline);
-        throw ApiException(408, 'انتهت مهلة الطلب، تحقق من سرعة الاتصال');
+        _tripCircuitBreaker();
+        throw ApiException(408, 'انتهت مهلة الطلب، تحقق من اتصال الخادم');
       } on SocketException catch (e) {
         lastErr = e;
         if (!switchedToTunnel && _connectionMode == ConnectionMode.auto && currentBase == _normalizeBaseUrl(_lanUrl)) {
           switchedToTunnel = true;
           currentBase = _normalizeBaseUrl(_tunnelUrl);
-          _setActiveRoute(ActiveRouteState.tunnel);
           continue;
         }
         if (attempt < retries) {
-          await Future.delayed(Duration(milliseconds: 700 * (attempt + 1)));
+          await Future.delayed(Duration(milliseconds: 500 * (attempt + 1)));
           continue;
         }
-        _setActiveRoute(ActiveRouteState.offline);
-        throw ApiException(0, 'تعذر الاتصال بالخادم، تحقق من الإنترنت أو قناة Cloudflare');
+        _tripCircuitBreaker();
+        throw ApiException(0, 'تعذر الاتصال بالخادم، يتم العمل بالوضع المحلي');
       } on http.ClientException catch (e) {
         lastErr = e;
         if (!switchedToTunnel && _connectionMode == ConnectionMode.auto && currentBase == _normalizeBaseUrl(_lanUrl)) {
           switchedToTunnel = true;
           currentBase = _normalizeBaseUrl(_tunnelUrl);
-          _setActiveRoute(ActiveRouteState.tunnel);
           continue;
         }
         if (attempt < retries) {
-          await Future.delayed(Duration(milliseconds: 700 * (attempt + 1)));
+          await Future.delayed(Duration(milliseconds: 500 * (attempt + 1)));
           continue;
         }
-        _setActiveRoute(ActiveRouteState.offline);
-        throw ApiException(0, 'انقطع الاتصال بالخادم أثناء التحميل، أعد المحاولة');
+        _tripCircuitBreaker();
+        throw ApiException(0, 'انقطع الاتصال بالخادم أثناء التحميل');
       } catch (e) {
         if (e is ApiException) rethrow;
         lastErr = e;
         if (attempt < retries) {
-          await Future.delayed(Duration(milliseconds: 600 * (attempt + 1)));
+          await Future.delayed(Duration(milliseconds: 450 * (attempt + 1)));
           continue;
         }
-        _setActiveRoute(ActiveRouteState.offline);
+        _tripCircuitBreaker();
         throw ApiException(0, 'خطأ في الاتصال بالخادم: $lastErr');
       }
     }
+    _tripCircuitBreaker();
     throw ApiException(0, 'تعذر الاتصال بالخادم');
   }
 
-  /// Full smooth product loading (matches the cloud web app):
-  /// - Immediately shows cached products (if any) so UI opens with zero delay.
-  /// - Fetches all products in one request (`limit=5000` + `include_archived=1` when requested)
-  ///   so no products are ever skipped due to mismatched page limits.
-  /// - If the server caps a page size, safely continues with consistent pagination.
+  /// Lightweight Delta Sync via `GET /sync?last_sync=<timestamp>`.
+  /// Downloads ONLY new/modified products, customers, and categories — super fast
+  /// on Cloudflare Tunnel and LAN, and merges them into LocalDataStore.
+  Future<int> syncCatalogDelta({bool force = false, bool silent = true}) async {
+    await LocalDataStore.instance.init();
+    if (!isLoggedIn) return 0;
+
+    if (!force && _lastDeltaAttemptAt != null) {
+      final elapsed = DateTime.now().difference(_lastDeltaAttemptAt!).inSeconds;
+      if (elapsed < 20 && LocalDataStore.instance.products.isNotEmpty) {
+        return 0;
+      }
+    }
+
+    if (_activeDeltaSync != null) {
+      return _activeDeltaSync!;
+    }
+
+    final completer = Completer<int>();
+    _activeDeltaSync = completer.future;
+    _lastDeltaAttemptAt = DateTime.now();
+
+    try {
+      final store = LocalDataStore.instance;
+      final cursor = (store.products.isNotEmpty && store.lastSyncTime != null && store.lastSyncTime!.isNotEmpty)
+          ? store.lastSyncTime!
+          : '1970-01-01 00:00:00';
+
+      final res = await get(
+        '/sync',
+        query: {'last_sync': cursor},
+        timeout: const Duration(seconds: 28),
+        retries: 1,
+        bypassCircuit: force,
+      );
+
+      if (res is Map) {
+        final data = res['data'] is Map ? Map<String, dynamic>.from(res['data']) : res;
+        final prods = extractList(data['products']);
+        final custs = extractList(data['customers']);
+        final cats = extractList(data['categories']);
+        final serverTime = (res['server_time'] ?? '').toString();
+
+        final changes = await store.mergeSyncDelta(
+          productsDelta: prods,
+          customersDelta: custs,
+          categoriesDelta: cats,
+          serverTime: serverTime,
+        );
+        completer.complete(changes);
+        return changes;
+      }
+      completer.complete(0);
+      return 0;
+    } catch (e) {
+      if (!silent) {
+        completer.completeError(e);
+        rethrow;
+      }
+      completer.complete(0);
+      return 0;
+    } finally {
+      _activeDeltaSync = null;
+    }
+  }
+
+  /// Offline-First & Delta-Synced product loader:
+  /// 1. Immediately returns cached local products in 0ms (no waiting, no UI freeze).
+  /// 2. Runs lightweight `GET /sync?last_sync=...` to pull ONLY new/changed products,
+  ///    customers, and categories over Cloudflare or LAN.
+  /// 3. Falls back to `/products` only if `/sync` is unavailable or local catalog is still empty.
   Future<List<Map<String, dynamic>>> fetchProductsProgressive({
     required void Function(List<Map<String, dynamic>> items, bool isDone, bool fromCache) onUpdate,
     bool includeArchived = false,
   }) async {
-    final cacheKey = includeArchived ? 'products_catalog_all' : 'products_catalog';
-    final cachedRaw = await loadCache(cacheKey);
-    final cachedList = extractList(cachedRaw);
-    if (cachedList.isNotEmpty) {
-      onUpdate(cachedList, false, true);
+    await LocalDataStore.instance.init();
+    final store = LocalDataStore.instance;
+
+    List<Map<String, dynamic>> currentProducts() {
+      if (includeArchived) return store.products;
+      return store.products.where((p) {
+        final active = p['is_active'];
+        final archived = p['is_archived'];
+        if (archived == true || archived == 1 || archived == '1') return false;
+        if (active == false || active == 0 || active == '0') return false;
+        return true;
+      }).toList(growable: false);
     }
 
-    final Map<int, Map<String, dynamic>> byId = {};
-    final List<Map<String, dynamic>> merged = [];
-
-    int addChunk(List<Map<String, dynamic>> chunk) {
-      int added = 0;
-      for (final p in chunk) {
-        final id = int.tryParse((p['id'] ?? '').toString()) ?? 0;
-        if (id > 0) {
-          if (!byId.containsKey(id)) {
-            byId[id] = p;
-            merged.add(p);
-            added++;
-          } else {
-            final idx = merged.indexWhere((e) => (int.tryParse((e['id'] ?? '').toString()) ?? 0) == id);
-            if (idx >= 0) merged[idx] = p;
-            byId[id] = p;
-          }
-        } else {
-          merged.add(p);
-          added++;
-        }
-      }
-      return added;
+    final initial = currentProducts();
+    if (initial.isNotEmpty) {
+      onUpdate(initial, false, true);
     }
 
+    // Try ultra-light Delta Sync first
     try {
-      const bulkLimit = 5000;
-      final baseQuery = <String, dynamic>{
-        'limit': bulkLimit,
-        if (includeArchived) 'include_archived': 1,
-      };
-      final firstRes = await get('/products', query: {...baseQuery, 'page': 1}, retries: 2);
-      final firstList = extractList(firstRes);
-      addChunk(firstList);
-
-      int? totalFromServer;
-      if (firstRes is Map) {
-        final rawTotal = firstRes['total'] ?? firstRes['total_count'] ?? (firstRes['pagination'] is Map ? firstRes['pagination']['total'] : null);
-        if (rawTotal != null) totalFromServer = int.tryParse(rawTotal.toString());
+      await syncCatalogDelta(force: initial.isEmpty, silent: false);
+      final updated = currentProducts();
+      if (updated.isNotEmpty) {
+        onUpdate(updated, true, false);
+        return updated;
       }
-
-      final serverCapped = totalFromServer != null && merged.length < totalFromServer;
-      if (!serverCapped && firstList.length < bulkLimit) {
-        onUpdate(List<Map<String, dynamic>>.from(merged), true, false);
-        if (merged.isNotEmpty) {
-          unawaited(saveCache(cacheKey, merged));
-        }
-        return merged;
+    } catch (_) {
+      // If offline and we have local products, finish cleanly without error!
+      if (initial.isNotEmpty) {
+        onUpdate(initial, true, true);
+        return initial;
       }
+    }
 
-      final pageSize = firstList.isNotEmpty ? firstList.length : 500;
-      onUpdate(List<Map<String, dynamic>>.from(merged), false, false);
-
-      for (int page = 2; page <= 30; page++) {
-        try {
-          final res = await get(
-            '/products',
-            query: {
-              'page': page,
-              'limit': pageSize,
-              if (includeArchived) 'include_archived': 1,
-            },
-            retries: 1,
-          );
-          final chunk = extractList(res);
-          if (chunk.isEmpty) break;
-          final added = addChunk(chunk);
-          if (added == 0) break;
-          final reachedTotal = totalFromServer != null && merged.length >= totalFromServer;
-          final done = reachedTotal || chunk.length < pageSize;
-          onUpdate(List<Map<String, dynamic>>.from(merged), done, false);
-          if (done) break;
-        } catch (_) {
-          break;
-        }
+    // Fallback to /products only if local store is still empty and server is reachable
+    try {
+      final res = await get(
+        '/products',
+        query: {
+          'page': 1,
+          'limit': 5000,
+          if (includeArchived) 'include_archived': 1,
+        },
+        retries: 1,
+      );
+      final list = extractList(res);
+      if (list.isNotEmpty) {
+        await store.replaceProducts(list);
       }
-
-      onUpdate(List<Map<String, dynamic>>.from(merged), true, false);
-      if (merged.isNotEmpty) {
-        unawaited(saveCache(cacheKey, merged));
-      }
-      return merged;
+      final finalList = currentProducts();
+      onUpdate(finalList, true, false);
+      return finalList;
     } catch (e) {
-      if (cachedList.isNotEmpty) {
-        onUpdate(cachedList, true, true);
-        return cachedList;
+      if (initial.isNotEmpty) {
+        onUpdate(initial, true, true);
+        return initial;
       }
       rethrow;
     }
@@ -815,70 +905,97 @@ class ApiClient extends ChangeNotifier {
     if (q.isEmpty) return [];
     final params = <String, dynamic>{'search': q, 'limit': 60};
     if (includeArchived) params['include_archived'] = 1;
-    final res = await get('/products', query: params, retries: 1);
+    final res = await get('/products', query: params, retries: 0);
     return extractList(res);
   }
 
   Future<dynamic> post(String path, Map<String, dynamic> body, {bool withAuth = true}) async {
+    if (isCircuitOpen) {
+      throw ApiException(503, 'الخادم غير متصل حالياً — يتم الحفظ بالوضع المحلي');
+    }
+
     String currentBase = activeBaseUrl;
     for (int attempt = 0; attempt < 2; attempt++) {
       final uri = _buildUri(path, null, currentBase);
+      final isLanBase = currentBase == _normalizeBaseUrl(_lanUrl);
       try {
         final res = await _http
             .post(uri, headers: _headers(withAuth: withAuth), body: jsonEncode(body))
-            .timeout(const Duration(seconds: 35));
-        _markOnlineFromBase(currentBase);
+            .timeout(Duration(seconds: isLanBase ? 12 : 16));
+
+        if (_isServerDownStatus(res.statusCode)) {
+          if (attempt == 0 && _connectionMode == ConnectionMode.auto && isLanBase) {
+            currentBase = _normalizeBaseUrl(_tunnelUrl);
+            continue;
+          }
+          _tripCircuitBreaker();
+          throw ApiException(res.statusCode, 'الخادم غير متاح حالياً (${res.statusCode})');
+        }
+
+        _resetCircuitBreaker(currentBase);
         return _handleResponse(res);
       } on SocketException catch (e) {
-        // Safe to failover LAN -> Tunnel ONLY on SocketException (connection refused / host unreachable, 0 bytes processed)
-        if (attempt == 0 && _connectionMode == ConnectionMode.auto && currentBase == _normalizeBaseUrl(_lanUrl)) {
+        if (attempt == 0 && _connectionMode == ConnectionMode.auto && isLanBase) {
           currentBase = _normalizeBaseUrl(_tunnelUrl);
-          _setActiveRoute(ActiveRouteState.tunnel);
           continue;
         }
-        _setActiveRoute(ActiveRouteState.offline);
+        _tripCircuitBreaker();
         throw ApiException(0, 'تعذر الاتصال بالخادم: $e');
       } on TimeoutException {
-        // Never auto-retry writes on TimeoutException to prevent duplicate commits if LAN already processed the request
-        _setActiveRoute(ActiveRouteState.offline);
+        _tripCircuitBreaker();
         throw ApiException(408, 'انتهت مهلة الإرسال، تحقق قبل إعادة المحاولة');
       } catch (e) {
         if (e is ApiException) rethrow;
-        _setActiveRoute(ActiveRouteState.offline);
+        _tripCircuitBreaker();
         throw ApiException(0, 'خطأ في الاتصال بالخادم: $e');
       }
     }
+    _tripCircuitBreaker();
     throw ApiException(0, 'تعذر الاتصال بالخادم');
   }
 
   Future<dynamic> put(String path, Map<String, dynamic> body) async {
+    if (isCircuitOpen) {
+      throw ApiException(503, 'الخادم غير متصل حالياً — يتم الحفظ بالوضع المحلي');
+    }
+
     String currentBase = activeBaseUrl;
     for (int attempt = 0; attempt < 2; attempt++) {
       final uri = _buildUri(path, null, currentBase);
+      final isLanBase = currentBase == _normalizeBaseUrl(_lanUrl);
       try {
         final res = await _http
             .put(uri, headers: _headers(), body: jsonEncode(body))
-            .timeout(const Duration(seconds: 35));
-        _markOnlineFromBase(currentBase);
+            .timeout(Duration(seconds: isLanBase ? 12 : 16));
+
+        if (_isServerDownStatus(res.statusCode)) {
+          if (attempt == 0 && _connectionMode == ConnectionMode.auto && isLanBase) {
+            currentBase = _normalizeBaseUrl(_tunnelUrl);
+            continue;
+          }
+          _tripCircuitBreaker();
+          throw ApiException(res.statusCode, 'الخادم غير متاح حالياً (${res.statusCode})');
+        }
+
+        _resetCircuitBreaker(currentBase);
         return _handleResponse(res);
       } on SocketException catch (e) {
-        if (attempt == 0 && _connectionMode == ConnectionMode.auto && currentBase == _normalizeBaseUrl(_lanUrl)) {
+        if (attempt == 0 && _connectionMode == ConnectionMode.auto && isLanBase) {
           currentBase = _normalizeBaseUrl(_tunnelUrl);
-          _setActiveRoute(ActiveRouteState.tunnel);
           continue;
         }
-        _setActiveRoute(ActiveRouteState.offline);
+        _tripCircuitBreaker();
         throw ApiException(0, 'تعذر الاتصال بالخادم: $e');
       } on TimeoutException {
-        // Never auto-retry writes on TimeoutException to prevent duplicate updates
-        _setActiveRoute(ActiveRouteState.offline);
+        _tripCircuitBreaker();
         throw ApiException(408, 'انتهت مهلة التحديث');
       } catch (e) {
         if (e is ApiException) rethrow;
-        _setActiveRoute(ActiveRouteState.offline);
+        _tripCircuitBreaker();
         throw ApiException(0, 'خطأ في الاتصال بالخادم: $e');
       }
     }
+    _tripCircuitBreaker();
     throw ApiException(0, 'تعذر الاتصال بالخادم');
   }
 

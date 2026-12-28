@@ -6,6 +6,7 @@ import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../core/api_client.dart';
+import '../core/local_store.dart';
 import '../core/app_theme.dart';
 import '../core/formatters.dart';
 import '../core/pdf_invoice_service.dart';
@@ -166,16 +167,30 @@ class _SaleScreenState extends State<SaleScreen> {
       });
     }
 
+    // Instant local warm-up (0ms) from LocalDataStore
+    final store = LocalDataStore.instance;
+    if (store.customers.isNotEmpty || store.wallets.isNotEmpty || store.currencies.isNotEmpty || store.recentSales.isNotEmpty) {
+      if (mounted) {
+        setState(() {
+          if (_customers.isEmpty && store.customers.isNotEmpty) _customers = List<Map<String, dynamic>>.from(store.customers);
+          if (_wallets.isEmpty && store.wallets.isNotEmpty) _wallets = List<Map<String, dynamic>>.from(store.wallets);
+          if (_currencies.isEmpty && store.currencies.isNotEmpty) _currencies = List<Map<String, dynamic>>.from(store.currencies);
+          if (_recentSales.isEmpty && store.recentSales.isNotEmpty) _recentSales = List<Map<String, dynamic>>.from(store.recentSales);
+        });
+      }
+    }
+
     Future<void> loadMeta() async {
       try {
         final res = await Future.wait([
-          api.get('/customers', query: {'limit': 1500}).catchError((_) => []),
           api.get('/wallets').catchError((_) => []),
           api.get('/currencies').catchError((_) => []),
         ]);
-        final custs = ApiClient.extractList(res[0]);
-        final walls = ApiClient.extractList(res[1]);
-        final currs = ApiClient.extractList(res[2]);
+        final walls = ApiClient.extractList(res[0]);
+        final currs = ApiClient.extractList(res[1]);
+        if (walls.isNotEmpty) unawaited(store.saveWallets(walls));
+        if (currs.isNotEmpty) unawaited(store.saveCurrencies(currs));
+        final custs = store.customers;
 
         int? baseCur;
         for (final c in currs) {
@@ -227,6 +242,9 @@ class _SaleScreenState extends State<SaleScreen> {
           if (!mounted) return;
           setState(() {
             _products = items;
+            if (store.customers.isNotEmpty) {
+              _customers = List<Map<String, dynamic>>.from(store.customers);
+            }
             if (items.isNotEmpty || isDone) _loadingCatalog = false;
             _syncingProducts = !isDone;
           });
@@ -248,12 +266,18 @@ class _SaleScreenState extends State<SaleScreen> {
   }
 
   Future<void> _loadRecentSales() async {
-    if (mounted) setState(() => _loadingRecent = true);
+    final store = LocalDataStore.instance;
+    if (_recentSales.isEmpty && store.recentSales.isNotEmpty && mounted) {
+      setState(() => _recentSales = List<Map<String, dynamic>>.from(store.recentSales));
+    }
+    if (mounted && _recentSales.isEmpty) setState(() => _loadingRecent = true);
     try {
-      final res = await ApiClient.instance.get('/sales', query: {'limit': 35, 'exclude_online': 1});
+      final res = await ApiClient.instance.get('/sales', query: {'limit': 40, 'exclude_online': 1});
+      final fresh = ApiClient.extractList(res);
+      if (fresh.isNotEmpty) unawaited(store.saveRecentSales(fresh));
       if (!mounted) return;
       setState(() {
-        _recentSales = ApiClient.extractList(res);
+        _recentSales = fresh;
         _loadingRecent = false;
       });
     } catch (_) {

@@ -118,6 +118,27 @@ jobs:
                       "android {\n    lint {\n        checkReleaseBuilds = false\n        abortOnError = false\n    }",
                       1,
                   )
+              # 4a. Permanent release keystore signing (allows seamless in-place APK upgrades forever)
+              ks_src = Path("signing/lamasat_pos_release.jks")
+              if ks_src.exists():
+                  shutil.copy2(ks_src, Path("android/app/lamasat_pos_release.jks"))
+                  if 'create("release")' not in g and "buildTypes {" in g:
+                      signing_block = (
+                          "    signingConfigs {\n"
+                          '        create("release") {\n'
+                          '            storeFile = file("lamasat_pos_release.jks")\n'
+                          '            storePassword = "LamasatPos2026Key"\n'
+                          '            keyAlias = "lamasat_pos"\n'
+                          '            keyPassword = "LamasatPos2026Key"\n'
+                          "        }\n"
+                          "    }\n\n"
+                          "    buildTypes {"
+                      )
+                      g = g.replace("    buildTypes {", signing_block, 1)
+                  g = g.replace(
+                      'signingConfig = signingConfigs.getByName("debug")',
+                      'signingConfig = signingConfigs.getByName("release")',
+                  )
               kts.write_text(g, encoding="utf-8")
 
           # 4b. Ensure ProGuard keep rules for CameraX / ML Kit (mobile_scanner)
