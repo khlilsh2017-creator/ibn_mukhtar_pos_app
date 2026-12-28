@@ -2,7 +2,9 @@ import 'package:flutter/material.dart';
 import '../core/api_client.dart';
 import '../core/app_theme.dart';
 import '../core/formatters.dart';
+import '../core/pdf_invoice_service.dart';
 import '../widgets/notifications_sheet.dart';
+import '../widgets/quick_toast.dart';
 
 class CashWalletsScreen extends StatefulWidget {
   const CashWalletsScreen({super.key});
@@ -22,7 +24,11 @@ class _CashWalletsScreenState extends State<CashWalletsScreen> with SingleTicker
   List<Map<String, dynamic>> _currencies = [];
   double _cashBaseTotal = 0;
   double _walletsBaseTotal = 0;
-  String _txFilter = 'all'; // all, cash, wallet, in, out
+  String _txSourceFilter = 'all'; // all, cash, wallets, wallet:<id>
+  String _txTypeFilter = 'all'; // all, deposit, withdraw, exchange, transfer
+  String _txDatePreset = 'all'; // all, today, 7d, 30d, custom
+  DateTimeRange? _txCustomRange;
+  bool _exportingPdf = false;
 
   @override
   void initState() {
@@ -43,9 +49,9 @@ class _CashWalletsScreenState extends State<CashWalletsScreen> with SingleTicker
     try {
       final res = await Future.wait([
         api.get('/cash').catchError((_) => {}),
-        api.get('/cash/transactions', query: {'limit': 60}).catchError((_) => []),
+        api.get('/cash/transactions', query: {'limit': 200}).catchError((_) => []),
         api.get('/wallets').catchError((_) => []),
-        api.get('/wallets/transactions', query: {'limit': 60}).catchError((_) => []),
+        api.get('/wallets/transactions', query: {'limit': 200}).catchError((_) => []),
         api.get('/currencies').catchError((_) => []),
       ]);
       final cashMap = res[0];
@@ -118,12 +124,55 @@ class _CashWalletsScreenState extends State<CashWalletsScreen> with SingleTicker
     }
   }
 
-  void _openTransferSheet({String initialType = 'cash_in'}) {
-    String type = initialType;
-    int? fromWalletId = _wallets.isNotEmpty ? Fmt.toInt(_wallets.first['id']) : null;
-    int? toWalletId = _wallets.length > 1 ? Fmt.toInt(_wallets[1]['id']) : fromWalletId;
-    int? currencyId = _currencies.isNotEmpty ? Fmt.toInt(_currencies.first['id']) : null;
-    int? toCurrencyId = _currencies.length > 1 ? Fmt.toInt(_currencies[1]['id']) : currencyId;
+  int? _baseCurrencyId() {
+    if (_currencies.isEmpty) return null;
+    for (final c in _currencies) {
+      if (c['is_base'] == true || c['is_base'] == 1 || c['is_base'] == '1') {
+        return Fmt.toInt(c['id']);
+      }
+    }
+    for (final c in _currencies) {
+      final code = (c['code'] ?? '').toString().trim().toUpperCase();
+      final name = (c['name'] ?? '').toString().trim();
+      if (code == 'YER' || code == 'ر.ي' || name.contains('يمني')) {
+        return Fmt.toInt(c['id']);
+      }
+    }
+    for (final c in _currencies) {
+      if ((Fmt.toDouble(c['rate_to_base'], 0) - 1.0).abs() < 0.0001) {
+        return Fmt.toInt(c['id']);
+      }
+    }
+    return Fmt.toInt(_currencies.first['id']);
+  }
+
+  int? _secondaryCurrencyId(int? excludeId) {
+    for (final c in _currencies) {
+      final id = Fmt.toInt(c['id']);
+      if (id != excludeId) return id;
+    }
+    return excludeId;
+  }
+
+  Map<String, dynamic>? _currencyById(int? id) {
+    if (id == null) return null;
+    for (final c in _currencies) {
+      if (Fmt.toInt(c['id']) == id) return c;
+    }
+    return null;
+  }
+
+  void _openTransferSheet({String initialType = 'cash_in', int? initialWalletId}) {
+    const validTypes = {'cash_in', 'cash_out', 'wallet', 'cash_exchange', 'wallet_exchange'};
+    String type = validTypes.contains(initialType) ? initialType : 'cash_in';
+    int? fromWalletId = (initialWalletId != null && _wallets.any((w) => Fmt.toInt(w['id']) == initialWalletId))
+        ? initialWalletId
+        : (_wallets.isNotEmpty ? Fmt.toInt(_wallets.first['id']) : null);
+    int? toWalletId = _wallets.length > 1
+        ? Fmt.toInt(_wallets.firstWhere((w) => Fmt.toInt(w['id']) != fromWalletId, orElse: () => _wallets.first)['id'])
+        : fromWalletId;
+    int? currencyId = _baseCurrencyId();
+    int? toCurrencyId = _secondaryCurrencyId(currencyId);
     final amountCtrl = TextEditingController();
     final rateCtrl = TextEditingController();
     final feeCtrl = TextEditingController(text: '0');
@@ -137,6 +186,26 @@ class _CashWalletsScreenState extends State<CashWalletsScreen> with SingleTicker
       shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(22))),
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setSheetState) {
+          final isExchange = type == 'cash_exchange' || type == 'wallet_exchange';
+          final amtVal = Fmt.toDouble(amountCtrl.text);
+          final fromCur = _currencyById(currencyId);
+          final toCur = _currencyById(toCurrencyId);
+          final fromRate = Fmt.toDouble(fromCur?['rate_to_base'], 1.0);
+          final toRate = Fmt.toDouble(toCur?['rate_to_base'], 1.0);
+          final customRate = Fmt.toDouble(rateCtrl.text);
+          double? previewDest;
+          if (isExchange && amtVal > 0 && fromCur != null && toCur != null && currencyId != toCurrencyId) {
+            final fromIsBase = (fromRate - 1.0).abs() < 0.0001 || Fmt.toInt(fromCur['is_base']) == 1;
+            final toIsBase = (toRate - 1.0).abs() < 0.0001 || Fmt.toInt(toCur['is_base']) == 1;
+            if (customRate > 0) {
+              previewDest = fromIsBase && !toIsBase
+                  ? (amtVal / customRate)
+                  : (!fromIsBase && toIsBase ? (amtVal * customRate) : (amtVal * customRate));
+            } else if (toRate > 0) {
+              previewDest = (amtVal * fromRate) / toRate;
+            }
+          }
+
           return Padding(
             padding: EdgeInsets.fromLTRB(16, 16, 16, MediaQuery.of(ctx).viewInsets.bottom + 16),
             child: SingleChildScrollView(
@@ -153,7 +222,8 @@ class _CashWalletsScreenState extends State<CashWalletsScreen> with SingleTicker
                       DropdownMenuItem(value: 'cash_in', child: Text('إيداع من الصندوق إلى محفظة')),
                       DropdownMenuItem(value: 'cash_out', child: Text('سحب من محفظة إلى الصندوق')),
                       DropdownMenuItem(value: 'wallet', child: Text('تحويل من محفظة إلى محفظة')),
-                      DropdownMenuItem(value: 'cash_exchange', child: Text('مصارفة نقدية بين عملتين')),
+                      DropdownMenuItem(value: 'cash_exchange', child: Text('مصارفة نقدية داخل الصندوق')),
+                      DropdownMenuItem(value: 'wallet_exchange', child: Text('مصارفة داخلية للمحفظة')),
                     ],
                     onChanged: (v) => setSheetState(() => type = v ?? 'cash_in'),
                   ),
@@ -172,10 +242,14 @@ class _CashWalletsScreenState extends State<CashWalletsScreen> with SingleTicker
                       items: _wallets.map((w) => DropdownMenuItem<int?>(value: Fmt.toInt(w['id']), child: Text((w['name'] ?? '').toString()))).toList(),
                       onChanged: (v) => setSheetState(() => toWalletId = v),
                     ),
-                  ] else if (type == 'cash_in' || type == 'cash_out') ...[
+                  ] else if (type == 'cash_in' || type == 'cash_out' || type == 'wallet_exchange') ...[
                     DropdownButtonFormField<int?>(
                       value: fromWalletId,
-                      decoration: InputDecoration(labelText: type == 'cash_in' ? 'المحفظة المستلمة' : 'المحفظة المسحوب منها'),
+                      decoration: InputDecoration(
+                        labelText: type == 'wallet_exchange'
+                            ? 'المحفظة المراد المصارفة داخلها'
+                            : (type == 'cash_in' ? 'المحفظة المستلمة' : 'المحفظة المسحوب منها'),
+                      ),
                       items: _wallets.map((w) => DropdownMenuItem<int?>(value: Fmt.toInt(w['id']), child: Text((w['name'] ?? '').toString()))).toList(),
                       onChanged: (v) => setSheetState(() => fromWalletId = v),
                     ),
@@ -184,22 +258,32 @@ class _CashWalletsScreenState extends State<CashWalletsScreen> with SingleTicker
                   Row(
                     children: [
                       Expanded(
-                        child: TextField(controller: amountCtrl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'المبلغ *')),
+                        child: TextField(
+                          controller: amountCtrl,
+                          keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                          onChanged: (_) => setSheetState(() {}),
+                          decoration: const InputDecoration(labelText: 'المبلغ *'),
+                        ),
                       ),
                       const SizedBox(width: 10),
                       Expanded(
                         child: DropdownButtonFormField<int?>(
                           value: currencyId,
-                          decoration: InputDecoration(labelText: type == 'cash_exchange' ? 'من عملة' : 'العملة'),
+                          decoration: InputDecoration(labelText: isExchange ? 'من عملة' : 'العملة'),
                           items: _currencies
                               .map((c) => DropdownMenuItem<int?>(value: Fmt.toInt(c['id']), child: Text((c['code'] ?? c['name'] ?? '').toString())))
                               .toList(),
-                          onChanged: (v) => setSheetState(() => currencyId = v),
+                          onChanged: (v) => setSheetState(() {
+                            currencyId = v;
+                            if (toCurrencyId == v) {
+                              toCurrencyId = _secondaryCurrencyId(v);
+                            }
+                          }),
                         ),
                       ),
                     ],
                   ),
-                  if (type == 'cash_exchange') ...[
+                  if (isExchange) ...[
                     const SizedBox(height: 10),
                     Row(
                       children: [
@@ -218,14 +302,35 @@ class _CashWalletsScreenState extends State<CashWalletsScreen> with SingleTicker
                           child: TextField(
                             controller: rateCtrl,
                             keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                            onChanged: (_) => setSheetState(() {}),
                             decoration: const InputDecoration(labelText: 'سعر الصرف (اختياري)'),
                           ),
                         ),
                       ],
                     ),
+                    if (previewDest != null) ...[
+                      const SizedBox(height: 8),
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                        decoration: BoxDecoration(
+                          color: AppTheme.purple.withOpacity(0.08),
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(color: AppTheme.purple.withOpacity(0.25)),
+                        ),
+                        child: Text(
+                          'المبلغ المتوقع بعد المصارفة: ${Fmt.money(previewDest, symbol: '')} ${toCur?['code'] ?? ''}',
+                          style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w800, color: AppTheme.purple),
+                        ),
+                      ),
+                    ],
                   ] else ...[
                     const SizedBox(height: 10),
-                    TextField(controller: feeCtrl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'رسوم التحويل (إن وجدت)')),
+                    TextField(
+                      controller: feeCtrl,
+                      keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                      decoration: const InputDecoration(labelText: 'رسوم التحويل (إن وجدت)'),
+                    ),
                     CheckboxListTile(
                       contentPadding: EdgeInsets.zero,
                       value: feeDeducted,
@@ -233,6 +338,7 @@ class _CashWalletsScreenState extends State<CashWalletsScreen> with SingleTicker
                       title: const Text('خصم الرسوم من المبلغ المحول', style: TextStyle(fontSize: 13)),
                     ),
                   ],
+                  const SizedBox(height: 6),
                   TextField(controller: noteCtrl, decoration: const InputDecoration(labelText: 'ملاحظة')),
                   const SizedBox(height: 16),
                   SizedBox(
@@ -242,27 +348,57 @@ class _CashWalletsScreenState extends State<CashWalletsScreen> with SingleTicker
                           ? null
                           : () async {
                               final amt = Fmt.toDouble(amountCtrl.text);
+                              final fee = isExchange ? 0.0 : Fmt.toDouble(feeCtrl.text);
                               if (amt <= 0) {
                                 ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('أدخل مبلغاً صحيحاً')));
                                 return;
                               }
+                              if (isExchange && (currencyId == null || toCurrencyId == null || currencyId == toCurrencyId)) {
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  const SnackBar(content: Text('اختر عملتين مختلفتين للمصارفة'), backgroundColor: AppTheme.danger),
+                                );
+                                return;
+                              }
+                              if (type == 'wallet' && (fromWalletId == null || toWalletId == null || fromWalletId == toWalletId)) {
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  const SnackBar(content: Text('اختر محفظتين مختلفتين للتحويل'), backgroundColor: AppTheme.danger),
+                                );
+                                return;
+                              }
+                              if (!isExchange && feeDeducted && fee >= amt) {
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  const SnackBar(content: Text('رسوم التحويل المخصومة يجب أن تكون أقل من المبلغ'), backgroundColor: AppTheme.danger),
+                                );
+                                return;
+                              }
                               setSheetState(() => saving = true);
                               try {
-                                await ApiClient.instance.post('/wallets/transfer', {
-                                  'type': type,
-                                  'wallet_id': fromWalletId,
-                                  'from_wallet_id': fromWalletId,
-                                  'to_wallet_id': toWalletId,
-                                  'currency_id': currencyId,
-                                  if (type == 'cash_exchange') 'from_currency_id': currencyId,
-                                  if (type == 'cash_exchange') 'to_currency_id': toCurrencyId,
-                                  if (type == 'cash_exchange' && rateCtrl.text.trim().isNotEmpty)
-                                    'exchange_rate': Fmt.toDouble(rateCtrl.text),
-                                  'amount': amt,
-                                  'fee': type == 'cash_exchange' ? 0 : Fmt.toDouble(feeCtrl.text),
-                                  'fee_deducted_from_amount': feeDeducted,
-                                  'note': noteCtrl.text.trim(),
-                                });
+                                if (type == 'wallet_exchange') {
+                                  await ApiClient.instance.post('/wallets/exchange', {
+                                    'wallet_id': fromWalletId,
+                                    'from_currency_id': currencyId,
+                                    'to_currency_id': toCurrencyId,
+                                    'amount': amt,
+                                    if (rateCtrl.text.trim().isNotEmpty) 'exchange_rate': Fmt.toDouble(rateCtrl.text),
+                                    'fee': 0,
+                                  });
+                                } else {
+                                  await ApiClient.instance.post('/wallets/transfer', {
+                                    'type': type,
+                                    'wallet_id': fromWalletId,
+                                    'from_wallet_id': fromWalletId,
+                                    'to_wallet_id': toWalletId,
+                                    'currency_id': currencyId,
+                                    if (type == 'cash_exchange') 'from_currency_id': currencyId,
+                                    if (type == 'cash_exchange') 'to_currency_id': toCurrencyId,
+                                    if (type == 'cash_exchange' && rateCtrl.text.trim().isNotEmpty)
+                                      'exchange_rate': Fmt.toDouble(rateCtrl.text),
+                                    'amount': amt,
+                                    'fee': fee,
+                                    'fee_deducted_from_amount': feeDeducted,
+                                    'note': noteCtrl.text.trim(),
+                                  });
+                                }
                                 if (!mounted) return;
                                 Navigator.pop(ctx);
                                 ScaffoldMessenger.of(context).showSnackBar(
@@ -402,13 +538,13 @@ class _CashWalletsScreenState extends State<CashWalletsScreen> with SingleTicker
         children: [
           Row(
             children: [
-              _quickOpBtn('توريد للصندوق', Icons.arrow_downward, AppTheme.success, 'cash_in'),
+              _quickOpBtn('توريد للصندوق', Icons.arrow_downward, AppTheme.success, 'cash_out'),
               const SizedBox(width: 6),
-              _quickOpBtn('سحب لمحفظة', Icons.arrow_upward, AppTheme.danger, 'cash_out'),
+              _quickOpBtn('إيداع لمحفظة', Icons.arrow_upward, AppTheme.danger, 'cash_in'),
               const SizedBox(width: 6),
-              _quickOpBtn('تحويل محافظ', Icons.swap_horiz, AppTheme.primary, 'wallet_to_wallet'),
+              _quickOpBtn('تحويل محافظ', Icons.swap_horiz, AppTheme.primary, 'wallet'),
               const SizedBox(width: 6),
-              _quickOpBtn('مصارفة', Icons.currency_exchange, AppTheme.purple, 'cash_exchange'),
+              _quickOpBtn('مصارفة صندوق', Icons.currency_exchange, AppTheme.purple, 'cash_exchange'),
             ],
           ),
           const SizedBox(height: 14),
@@ -489,6 +625,18 @@ class _CashWalletsScreenState extends State<CashWalletsScreen> with SingleTicker
                         child: Text((w['name'] ?? '').toString(),
                             style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 15.5)),
                       ),
+                      TextButton.icon(
+                        style: TextButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                          foregroundColor: AppTheme.purple,
+                        ),
+                        onPressed: () => _openTransferSheet(
+                          initialType: 'wallet_exchange',
+                          initialWalletId: Fmt.toInt(w['id']),
+                        ),
+                        icon: const Icon(Icons.currency_exchange, size: 16),
+                        label: const Text('مصارفة داخلية', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w800)),
+                      ),
                     ],
                   ),
                   const SizedBox(height: 10),
@@ -508,7 +656,7 @@ class _CashWalletsScreenState extends State<CashWalletsScreen> with SingleTicker
                             borderRadius: BorderRadius.circular(10),
                           ),
                           child: Text(
-                            '${Fmt.money(val)} ${b['code'] ?? ''}',
+                            '${Fmt.money(val, symbol: '')} ${b['code'] ?? ''}',
                             style: TextStyle(
                               fontWeight: FontWeight.w800,
                               color: val >= 0 ? AppTheme.primary : AppTheme.danger,
@@ -553,6 +701,142 @@ class _CashWalletsScreenState extends State<CashWalletsScreen> with SingleTicker
     }
   }
 
+  String _txCategory(Map<String, dynamic> tx) {
+    final raw = (tx['type'] ?? '').toString().toLowerCase();
+    final desc = (tx['description'] ?? tx['note'] ?? '').toString().toLowerCase();
+    if (raw.contains('exchange') || desc.contains('مصارفة')) return 'exchange';
+    if (raw.contains('transfer') || raw == 'wallet_to_wallet' || desc.contains('تحويل بين')) return 'transfer';
+    if (['deposit', 'open', 'in', 'credit', 'cash_in'].contains(raw)) return 'deposit';
+    return 'withdraw';
+  }
+
+  bool _matchesDatePreset(dynamic rawDate) {
+    if (_txDatePreset == 'all') return true;
+    final s = (rawDate ?? '').toString().trim();
+    if (s.isEmpty) return false;
+    final dt = DateTime.tryParse(s) ?? DateTime.tryParse(s.replaceAll(' ', 'T'));
+    if (dt == null) return false;
+    final local = dt.toLocal();
+    final d = DateTime(local.year, local.month, local.day);
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    if (_txDatePreset == 'today') return d == today;
+    if (_txDatePreset == '7d') return !d.isBefore(today.subtract(const Duration(days: 6)));
+    if (_txDatePreset == '30d') return !d.isBefore(today.subtract(const Duration(days: 29)));
+    if (_txDatePreset == 'custom' && _txCustomRange != null) {
+      final start = DateTime(_txCustomRange!.start.year, _txCustomRange!.start.month, _txCustomRange!.start.day);
+      final end = DateTime(_txCustomRange!.end.year, _txCustomRange!.end.month, _txCustomRange!.end.day);
+      return !d.isBefore(start) && !d.isAfter(end);
+    }
+    return true;
+  }
+
+  Future<void> _pickCustomDateRange() async {
+    final now = DateTime.now();
+    final picked = await showDateRangePicker(
+      context: context,
+      firstDate: DateTime(2020),
+      lastDate: DateTime(now.year + 1, 12, 31),
+      initialDateRange: _txCustomRange ??
+          DateTimeRange(
+            start: now.subtract(const Duration(days: 7)),
+            end: now,
+          ),
+      helpText: 'اختر الفترة الزمنية للحركات',
+      saveText: 'تطبيق',
+      cancelText: 'إلغاء',
+    );
+    if (picked != null && mounted) {
+      setState(() {
+        _txCustomRange = picked;
+        _txDatePreset = 'custom';
+      });
+    }
+  }
+
+  String _formatDateYmd(DateTime d) {
+    return '${d.year}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
+  }
+
+  String _sourceFilterLabel() {
+    if (_txSourceFilter == 'all') return 'الكل (الصندوق والمحافظ)';
+    if (_txSourceFilter == 'cash') return 'الصندوق فقط';
+    if (_txSourceFilter == 'wallets') return 'كل المحافظ';
+    if (_txSourceFilter.startsWith('wallet:')) {
+      final wid = int.tryParse(_txSourceFilter.substring(7));
+      for (final w in _wallets) {
+        if (Fmt.toInt(w['id']) == wid) return 'محفظة ${(w['name'] ?? '').toString()}';
+      }
+      return 'محفظة محددة';
+    }
+    return 'الكل';
+  }
+
+  String _typeFilterLabel() {
+    switch (_txTypeFilter) {
+      case 'deposit':
+        return 'إيداع / توريد';
+      case 'withdraw':
+        return 'سحب / صرف';
+      case 'exchange':
+        return 'مصارفة';
+      case 'transfer':
+        return 'تحويل';
+      default:
+        return 'كل العمليات';
+    }
+  }
+
+  String _dateFilterLabel() {
+    switch (_txDatePreset) {
+      case 'today':
+        return 'اليوم';
+      case '7d':
+        return 'آخر 7 أيام';
+      case '30d':
+        return 'آخر 30 يوماً';
+      case 'custom':
+        if (_txCustomRange != null) {
+          return '${_formatDateYmd(_txCustomRange!.start)} إلى ${_formatDateYmd(_txCustomRange!.end)}';
+        }
+        return 'فترة مخصصة';
+      default:
+        return 'كل التواريخ';
+    }
+  }
+
+  Future<void> _exportMovements(List<Map<String, dynamic>> filtered, double totalIn, double totalOut, {bool asImage = false}) async {
+    if (_exportingPdf) return;
+    if (filtered.isEmpty) {
+      QuickToast.show(context, 'لا توجد حركات لتصديرها', isError: true);
+      return;
+    }
+    setState(() => _exportingPdf = true);
+    try {
+      final summary = '${_sourceFilterLabel()} • ${_typeFilterLabel()} • ${_dateFilterLabel()}';
+      final bytes = await PdfInvoiceService.buildCashMovementsPdf(
+        filterSummary: summary,
+        rows: filtered,
+        totalIn: totalIn,
+        totalOut: totalOut,
+        cashBaseTotal: _cashBaseTotal,
+        walletsBaseTotal: _walletsBaseTotal,
+      );
+      final stamp = Fmt.todayIso().replaceAll('-', '');
+      if (asImage) {
+        await PdfInvoiceService.saveAndShareAsImage(bytes, 'cash_movements_$stamp', share: false);
+        if (mounted) QuickToast.show(context, 'تم حفظ كشف الحركات كصورة في المعرض');
+      } else {
+        await PdfInvoiceService.savePdfToDevice(bytes, 'cash_movements_$stamp');
+        if (mounted) QuickToast.show(context, 'تم حفظ كشف حركات الصندوق كملف PDF في الملفات');
+      }
+    } catch (e) {
+      if (mounted) QuickToast.show(context, 'تعذر حفظ الكشف: $e', isError: true);
+    } finally {
+      if (mounted) setState(() => _exportingPdf = false);
+    }
+  }
+
   Widget _buildAllTxTab() {
     final combined = [
       ..._cashTx.map((e) => {...e, '_src': 'صندوق', '_isCash': true}),
@@ -561,43 +845,210 @@ class _CashWalletsScreenState extends State<CashWalletsScreen> with SingleTicker
     combined.sort((a, b) => (b['created_at'] ?? '').toString().compareTo((a['created_at'] ?? '').toString()));
 
     final filtered = combined.where((tx) {
-      final isIn = ['deposit', 'open', 'in', 'credit', 'cash_in'].contains((tx['type'] ?? '').toString().toLowerCase());
-      if (_txFilter == 'cash') return tx['_isCash'] == true;
-      if (_txFilter == 'wallet') return tx['_isCash'] == false;
-      if (_txFilter == 'in') return isIn;
-      if (_txFilter == 'out') return !isIn;
+      // Source / Wallet filter
+      if (_txSourceFilter == 'cash' && tx['_isCash'] != true) return false;
+      if (_txSourceFilter == 'wallets' && tx['_isCash'] == true) return false;
+      if (_txSourceFilter.startsWith('wallet:')) {
+        if (tx['_isCash'] == true) return false;
+        final wid = int.tryParse(_txSourceFilter.substring(7));
+        if (wid != null && Fmt.toInt(tx['wallet_id']) != wid) {
+          String? wName;
+          for (final w in _wallets) {
+            if (Fmt.toInt(w['id']) == wid) {
+              wName = (w['name'] ?? '').toString();
+              break;
+            }
+          }
+          if (wName == null || (tx['_src'] ?? '').toString() != wName) return false;
+        }
+      }
+      // Operation type filter
+      if (_txTypeFilter != 'all' && _txCategory(tx) != _txTypeFilter) return false;
+      // Date filter
+      if (!_matchesDatePreset(tx['created_at'] ?? tx['date'])) return false;
       return true;
     }).toList();
 
-    Widget chip(String key, String label) => Padding(
+    double totalIn = 0;
+    double totalOut = 0;
+    for (final tx in filtered) {
+      final rawType = (tx['type'] ?? '').toString().toLowerCase();
+      final isIn = ['deposit', 'open', 'in', 'credit', 'cash_in'].contains(rawType);
+      final amt = Fmt.toDouble(tx['amount']);
+      if (isIn) {
+        totalIn += amt;
+      } else {
+        totalOut += amt;
+      }
+    }
+
+    final validSourceKeys = <String>{
+      'all',
+      'cash',
+      'wallets',
+      ..._wallets.map((w) => 'wallet:${Fmt.toInt(w['id'])}'),
+    };
+    final effectiveSource = validSourceKeys.contains(_txSourceFilter) ? _txSourceFilter : 'all';
+
+    Widget dateChip(String key, String label, {VoidCallback? onTap}) => Padding(
           padding: const EdgeInsets.only(left: 6),
           child: ChoiceChip(
-            label: Text(label, style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700)),
-            selected: _txFilter == key,
-            onSelected: (_) => setState(() => _txFilter = key),
+            visualDensity: VisualDensity.compact,
+            label: Text(label, style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700)),
+            selected: _txDatePreset == key,
+            onSelected: (_) {
+              if (onTap != null) {
+                onTap();
+              } else {
+                setState(() => _txDatePreset = key);
+              }
+            },
           ),
         );
 
+    Widget typeChip(String key, String label) => Padding(
+          padding: const EdgeInsets.only(left: 6),
+          child: ChoiceChip(
+            visualDensity: VisualDensity.compact,
+            label: Text(label, style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700)),
+            selected: _txTypeFilter == key,
+            onSelected: (_) => setState(() => _txTypeFilter = key),
+          ),
+        );
+
+    final hasActiveFilter = effectiveSource != 'all' || _txTypeFilter != 'all' || _txDatePreset != 'all';
+
     return Column(
       children: [
-        SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
-          child: Row(
+        // Filter Panel
+        Container(
+          color: Theme.of(context).cardColor,
+          padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              chip('all', 'الكل (${combined.length})'),
-              chip('cash', 'الصندوق (${_cashTx.length})'),
-              chip('wallet', 'المحافظ (${_walletTx.length})'),
-              chip('in', 'وارد (+)'),
-              chip('out', 'صادر (-)'),
+              // Row 1: Source/Wallet Dropdown + Export PDF / Image
+              Row(
+                children: [
+                  Expanded(
+                    child: DropdownButtonFormField<String>(
+                      value: effectiveSource,
+                      isDense: true,
+                      decoration: const InputDecoration(
+                        labelText: 'الحساب / المحفظة',
+                        contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                      ),
+                      items: [
+                        const DropdownMenuItem(value: 'all', child: Text('الكل (الصندوق والمحافظ)', overflow: TextOverflow.ellipsis)),
+                        DropdownMenuItem(value: 'cash', child: Text('الصندوق فقط (${_cashTx.length})')),
+                        DropdownMenuItem(value: 'wallets', child: Text('كل المحافظ (${_walletTx.length})')),
+                        ..._wallets.map((w) => DropdownMenuItem(
+                              value: 'wallet:${Fmt.toInt(w['id'])}',
+                              child: Text('محفظة: ${(w['name'] ?? '').toString()}', overflow: TextOverflow.ellipsis),
+                            )),
+                      ],
+                      onChanged: (v) => setState(() => _txSourceFilter = v ?? 'all'),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  FilledButton.icon(
+                    style: FilledButton.styleFrom(
+                      backgroundColor: AppTheme.primary,
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+                    ),
+                    onPressed: _exportingPdf ? null : () => _exportMovements(filtered, totalIn, totalOut, asImage: false),
+                    icon: _exportingPdf
+                        ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
+                        : const Icon(Icons.picture_as_pdf_outlined, size: 17),
+                    label: const Text('حفظ PDF', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800)),
+                  ),
+                  const SizedBox(width: 6),
+                  IconButton.filledTonal(
+                    tooltip: 'حفظ الكشف كصورة',
+                    onPressed: _exportingPdf ? null : () => _exportMovements(filtered, totalIn, totalOut, asImage: true),
+                    icon: const Icon(Icons.image_outlined, size: 19),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              // Row 2: Date Presets
+              SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  children: [
+                    dateChip('all', 'كل التواريخ'),
+                    dateChip('today', 'اليوم'),
+                    dateChip('7d', 'آخر 7 أيام'),
+                    dateChip('30d', 'آخر 30 يوماً'),
+                    dateChip(
+                      'custom',
+                      _txDatePreset == 'custom' && _txCustomRange != null
+                          ? '${_formatDateYmd(_txCustomRange!.start)} .. ${_formatDateYmd(_txCustomRange!.end)}'
+                          : 'فترة مخصصة 📅',
+                      onTap: _pickCustomDateRange,
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 4),
+              // Row 3: Operation Type Chips
+              SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  children: [
+                    typeChip('all', 'كل العمليات'),
+                    typeChip('deposit', 'إيداع (+)'),
+                    typeChip('withdraw', 'سحب (-)'),
+                    typeChip('exchange', 'مصارفة'),
+                    typeChip('transfer', 'تحويل'),
+                    if (hasActiveFilter)
+                      Padding(
+                        padding: const EdgeInsets.only(right: 4),
+                        child: TextButton(
+                          style: TextButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.symmetric(horizontal: 8),
+                          ),
+                          onPressed: () => setState(() {
+                            _txSourceFilter = 'all';
+                            _txTypeFilter = 'all';
+                            _txDatePreset = 'all';
+                            _txCustomRange = null;
+                          }),
+                          child: const Text('إعادة ضبط', style: TextStyle(fontSize: 11.5, color: AppTheme.danger)),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 6),
+              // Compact Filtered Summary Bar
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                decoration: BoxDecoration(
+                  color: AppTheme.primary.withOpacity(0.06),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Text('النتائج: ${filtered.length}', style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w800)),
+                    Text('وارد: +${Fmt.money(totalIn, symbol: '')}',
+                        style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w800, color: AppTheme.success)),
+                    Text('صادر: -${Fmt.money(totalOut, symbol: '')}',
+                        style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w800, color: AppTheme.danger)),
+                  ],
+                ),
+              ),
             ],
           ),
         ),
+        const Divider(height: 1),
         Expanded(
           child: RefreshIndicator(
             onRefresh: _loadData,
             child: filtered.isEmpty
-                ? const Center(child: Text('لا توجد حركات مطابقة'))
+                ? const Center(child: Text('لا توجد حركات مطابقة لمعايير التصفية'))
                 : ListView.builder(
                     padding: const EdgeInsets.fromLTRB(12, 6, 12, 84),
                     itemCount: filtered.length,
@@ -607,6 +1058,8 @@ class _CashWalletsScreenState extends State<CashWalletsScreen> with SingleTicker
                       final isIn = ['deposit', 'open', 'in', 'credit', 'cash_in'].contains(rawType.toLowerCase());
                       final desc = (tx['description'] ?? tx['note'] ?? '').toString().trim();
                       final label = desc.isNotEmpty ? desc : _arTxType(rawType);
+                      final rawCurr = (tx['currency_code'] ?? tx['currency'] ?? '').toString().trim();
+                      final currLabel = (rawCurr.isEmpty || rawCurr.toUpperCase() == 'YER' || rawCurr == 'ر.ي') ? 'ريال' : rawCurr;
                       return Card(
                         child: ListTile(
                           dense: true,
@@ -621,7 +1074,7 @@ class _CashWalletsScreenState extends State<CashWalletsScreen> with SingleTicker
                           subtitle: Text('${_arTxType(rawType)} | ${Fmt.dateShort(tx['created_at'])}',
                               style: const TextStyle(fontSize: 11.5)),
                           trailing: Text(
-                            '${isIn ? '+' : '-'}${Fmt.money(tx['amount'])} ${tx['currency_code'] ?? ''}',
+                            '${isIn ? '+' : '-'}${Fmt.money(tx['amount'], symbol: '')} $currLabel',
                             style: TextStyle(fontWeight: FontWeight.w900, color: isIn ? AppTheme.success : AppTheme.danger),
                           ),
                         ),

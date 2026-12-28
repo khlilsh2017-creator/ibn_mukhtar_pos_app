@@ -881,6 +881,181 @@ class PdfInvoiceService {
     return doc.save();
   }
 
+  static Future<Uint8List> buildCashMovementsPdf({
+    required String filterSummary,
+    required List<Map<String, dynamic>> rows,
+    required double totalIn,
+    required double totalOut,
+    double? cashBaseTotal,
+    double? walletsBaseTotal,
+  }) async {
+    await _ensureAssets();
+    final doc = pw.Document();
+    final theme = pw.ThemeData.withFont(
+      base: _regularFont!,
+      bold: _boldFont!,
+      fontFallback: [pw.Font.helvetica(), pw.Font.helveticaBold()],
+    );
+
+    final netFlow = totalIn - totalOut;
+    String arType(String raw) {
+      switch (raw.toLowerCase()) {
+        case 'deposit':
+        case 'in':
+        case 'cash_in':
+          return 'إيداع / توريد';
+        case 'withdraw':
+        case 'out':
+        case 'cash_out':
+          return 'سحب / صرف';
+        case 'open':
+          return 'رصيد افتتاحي';
+        case 'credit':
+          return 'دائن (+)';
+        case 'debit':
+          return 'مدين (-)';
+        case 'transfer':
+        case 'wallet_to_wallet':
+          return 'تحويل بين المحافظ';
+        case 'cash_exchange':
+        case 'wallet_exchange':
+        case 'exchange':
+          return 'مصارفة عملات';
+        default:
+          return translateTerm(raw);
+      }
+    }
+
+    doc.addPage(
+      pw.MultiPage(
+        pageTheme: pw.PageTheme(
+          pageFormat: PdfPageFormat.a4,
+          margin: const pw.EdgeInsets.all(22),
+          textDirection: pw.TextDirection.rtl,
+          theme: theme,
+          buildBackground: (_) => pw.FullPage(
+            ignoreMargins: true,
+            child: pw.Container(color: PdfColors.white),
+          ),
+        ),
+        build: (ctx) => [
+          _buildHeader(
+            title: 'كشف حركات الصندوق والمحافظ',
+            refNumber: '${rows.length} حركة',
+            date: Fmt.todayIso(),
+          ),
+          pw.SizedBox(height: 10),
+          pw.Container(
+            width: double.infinity,
+            padding: const pw.EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            decoration: pw.BoxDecoration(
+              color: _brandNavySoft,
+              borderRadius: pw.BorderRadius.circular(8),
+              border: pw.Border.all(color: _brandNavyBorder, width: 0.8),
+            ),
+            child: pw.Text(
+              'نطاق التقرير: ${cleanText(filterSummary)}',
+              textAlign: pw.TextAlign.right,
+              style: pw.TextStyle(fontSize: 9.5, fontWeight: pw.FontWeight.bold, color: _brandNavyDark),
+            ),
+          ),
+          pw.SizedBox(height: 8),
+          pw.Row(
+            mainAxisAlignment: pw.MainAxisAlignment.spaceAround,
+            children: [
+              _miniStat('عدد الحركات', '${rows.length}'),
+              _miniStat('إجمالي الوارد (+)', Fmt.money(totalIn, currency: 'ريال')),
+              _miniStat('إجمالي الصادر (-)', Fmt.money(totalOut, currency: 'ريال')),
+              _miniStat('صافي الحركة', '${netFlow >= 0 ? '+' : '-'}${Fmt.money(netFlow.abs(), currency: 'ريال')}'),
+            ],
+          ),
+          if (cashBaseTotal != null || walletsBaseTotal != null) ...[
+            pw.SizedBox(height: 6),
+            pw.Row(
+              mainAxisAlignment: pw.MainAxisAlignment.spaceAround,
+              children: [
+                if (cashBaseTotal != null)
+                  _miniStat('رصيد الصندوق الحالي', Fmt.money(cashBaseTotal, currency: 'ريال')),
+                if (walletsBaseTotal != null)
+                  _miniStat('رصيد المحافظ الحالي', Fmt.money(walletsBaseTotal, currency: 'ريال')),
+              ],
+            ),
+          ],
+          pw.SizedBox(height: 12),
+          pw.Table(
+            border: pw.TableBorder.all(color: _brandNavyBorder, width: 0.65),
+            columnWidths: const {
+              0: pw.FixedColumnWidth(84),
+              1: pw.FlexColumnWidth(2.6),
+              2: pw.FixedColumnWidth(76),
+              3: pw.FixedColumnWidth(76),
+              4: pw.FixedColumnWidth(66),
+              5: pw.FixedColumnWidth(24),
+            },
+            children: [
+              pw.TableRow(
+                decoration: pw.BoxDecoration(
+                  color: _brandNavy,
+                  border: pw.Border(bottom: pw.BorderSide(color: _brandOrange, width: 2.0)),
+                ),
+                children: [
+                  _th('المبلغ'),
+                  _th('البيان / الملاحظة'),
+                  _th('نوع العملية'),
+                  _th('الحساب'),
+                  _th('التاريخ'),
+                  _th('#'),
+                ],
+              ),
+              if (rows.isEmpty)
+                pw.TableRow(
+                  children: [
+                    _td('-', align: pw.TextAlign.center),
+                    _td('لا توجد حركات مطابقة لمعايير التصفية', align: pw.TextAlign.right),
+                    _td('-', align: pw.TextAlign.center),
+                    _td('-', align: pw.TextAlign.center),
+                    _td('-', align: pw.TextAlign.center),
+                    _td('-', align: pw.TextAlign.center),
+                  ],
+                )
+              else
+                ...rows.asMap().entries.map((entry) {
+                  final idx = entry.key + 1;
+                  final tx = entry.value;
+                  final rawType = (tx['type'] ?? '').toString();
+                  final isIn = ['deposit', 'open', 'in', 'credit', 'cash_in'].contains(rawType.toLowerCase());
+                  final amt = Fmt.toDouble(tx['amount']);
+                  final cLabel = _arabicCurrencyLabel((tx['currency_code'] ?? tx['currency'] ?? '').toString());
+                  final desc = cleanText(tx['description'] ?? tx['note'] ?? arType(rawType));
+                  final src = cleanText(tx['_src'] ?? (tx['_isCash'] == true ? 'صندوق' : (tx['wallet_name'] ?? 'محفظة')));
+                  final dt = cleanText((tx['created_at'] ?? tx['date'] ?? '').toString()).split('T').first.split(' ').first;
+                  return pw.TableRow(
+                    decoration: idx % 2 == 0 ? pw.BoxDecoration(color: _brandNavySoft) : const pw.BoxDecoration(color: PdfColors.white),
+                    children: [
+                      _td(
+                        '${isIn ? '+' : '-'}${Fmt.money(amt, symbol: '')} $cLabel',
+                        align: pw.TextAlign.center,
+                        bold: true,
+                        color: isIn ? PdfColor.fromHex('#15803D') : PdfColor.fromHex('#B91C1C'),
+                      ),
+                      _td(desc.isEmpty ? arType(rawType) : desc, align: pw.TextAlign.right),
+                      _td(arType(rawType), align: pw.TextAlign.center),
+                      _td(src, align: pw.TextAlign.center),
+                      _td(dt, align: pw.TextAlign.center),
+                      _td('$idx', align: pw.TextAlign.center),
+                    ],
+                  );
+                }),
+            ],
+          ),
+          pw.SizedBox(height: 14),
+          _buildFooter(),
+        ],
+      ),
+    );
+    return doc.save();
+  }
+
   static Future<Uint8List> buildVoucherPdf({
     required String title,
     required String partyLabel,
