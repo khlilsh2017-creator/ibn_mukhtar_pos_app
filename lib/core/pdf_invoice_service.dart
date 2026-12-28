@@ -27,6 +27,24 @@ class PdfInvoiceService {
   static final PdfColor _brandOrangeSoft = PdfColor.fromHex('#FFF7ED');
   static final PdfColor _brandOrangeBorder = PdfColor.fromHex('#FDBA74');
 
+  static String _arabicCurrencyLabel(String raw) {
+    final c = cleanText(raw);
+    final u = c.toUpperCase();
+    if (c.isEmpty ||
+        u == 'YER' ||
+        u == 'YE' ||
+        u == 'RY' ||
+        c == 'ر.ي' ||
+        c == 'ر.ي.' ||
+        c == 'ريال يمني' ||
+        c == 'ريال') {
+      return 'ريال';
+    }
+    if (u == 'SAR' || c == 'ر.س' || c == 'ر.س.') return 'ريال سعودي';
+    if (u == 'USD' || c == r'$') return 'دولار';
+    return c;
+  }
+
   static Future<bool> getShowNotesInInvoice() async {
     final prefs = await SharedPreferences.getInstance();
     return prefs.getBool(kPrefShowNotesInInvoice) ?? false;
@@ -377,7 +395,7 @@ class PdfInvoiceService {
     final resolvedTotal = total ?? grandTotal ?? 0.0;
     final resolvedPaid = paid ?? paidAmount;
     final resolvedIsOnline = isOnlineOrder || title.contains('إنترنت') || title.contains('طلب');
-    final currLabel = cleanText(currency);
+    final currLabel = _arabicCurrencyLabel(currency);
     await _ensureAssets();
     final doc = pw.Document();
     final theme = pw.ThemeData.withFont(
@@ -434,13 +452,6 @@ class PdfInvoiceService {
       if (cleanText(deliveryType).isNotEmpty) {'k': 'نوع التوصيل', 'v': translateTerm(deliveryType)},
       if (cleanText(driverName).isNotEmpty) {'k': 'المندوب', 'v': cleanText(driverName)},
       if (cleanText(paymentMethod).isNotEmpty) {'k': 'طريقة الدفع', 'v': translateTerm(paymentMethod)},
-      if (cleanText(currency).isNotEmpty)
-        {
-          'k': 'العملة',
-          'v': (exchangeRate > 0 && (exchangeRate - 1.0).abs() > 0.0001)
-              ? '${cleanText(currency)} (سعر الصرف: ${Fmt.qty(exchangeRate)})'
-              : cleanText(currency),
-        },
     ];
 
     doc.addPage(
@@ -628,7 +639,10 @@ class PdfInvoiceService {
               ),
               child: pw.Column(
                 children: [
-                  _sumRow('المجموع قبل الخصم', Fmt.money(displayGrossSubtotal, currency: currLabel)),
+                  _sumRow(
+                    totalAllDiscounts > 0 ? 'المجموع قبل الخصم' : 'المجموع',
+                    Fmt.money(displayGrossSubtotal, currency: currLabel),
+                  ),
                   if (sumItemDiscounts > 0)
                     _sumRow('إجمالي خصم المنتجات', '- ${Fmt.money(sumItemDiscounts, currency: currLabel)}', valueColor: PdfColor.fromHex('#B91C1C')),
                   if (discount > 0)
@@ -637,9 +651,7 @@ class PdfInvoiceService {
                     _sumRow('إجمالي الخصم الكلي', '- ${Fmt.money(totalAllDiscounts, currency: currLabel)}', valueColor: PdfColor.fromHex('#991B1B'), bold: true),
                   if (deliveryFee > 0 || resolvedIsOnline)
                     _sumRow(
-                      cleanText(deliveryFeePayment).isNotEmpty
-                          ? 'رسوم التوصيل (${cleanText(deliveryFeePayment)})'
-                          : 'رسوم التوصيل',
+                      'رسوم التوصيل',
                       Fmt.money(deliveryFee, currency: currLabel),
                     ),
                   pw.Divider(color: _brandOrange, thickness: 1.0, height: 10),
