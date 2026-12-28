@@ -27,7 +27,7 @@ class PdfInvoiceService {
   static final PdfColor _brandOrangeSoft = PdfColor.fromHex('#FFF7ED');
   static final PdfColor _brandOrangeBorder = PdfColor.fromHex('#FDBA74');
 
-  static String _arabicCurrencyLabel(String raw) {
+  static String _arabicCurrencyLabel(String? raw) {
     final c = cleanText(raw);
     final u = c.toUpperCase();
     if (c.isEmpty ||
