@@ -82,6 +82,19 @@ class _OrdersScreenState extends State<OrdersScreen> with SingleTickerProviderSt
     }).toList();
   }
 
+  double _resolveOrderDiscount(Map<String, dynamic> ord) {
+    final discAmt = Fmt.toDouble(ord['discount_amount']);
+    if (discAmt > 0) return discAmt;
+    final raw = Fmt.toDouble(ord['discount']);
+    if (raw <= 0) return 0.0;
+    final dtype = (ord['discount_type'] ?? 'fixed').toString().trim().toLowerCase();
+    if (dtype == 'percentage' || dtype == 'percent') {
+      final sub = Fmt.toDouble(ord['subtotal'] ?? ord['total_amount']);
+      return sub * (raw.clamp(0.0, 100.0) / 100.0);
+    }
+    return raw;
+  }
+
   Future<void> _loadOrders() async {
     final store = LocalDataStore.instance;
     final hasCached = store.recentOrders.isNotEmpty;
@@ -346,7 +359,7 @@ class _OrdersScreenState extends State<OrdersScreen> with SingleTickerProviderSt
                               statusText: (fullOrder['status'] ?? status).toString(),
                               items: orderItems,
                               subTotal: Fmt.toDouble(fullOrder['subtotal'] ?? total),
-                              discount: Fmt.toDouble(fullOrder['discount']),
+                              discount: _resolveOrderDiscount(fullOrder),
                               deliveryFee: Fmt.toDouble(fullOrder['delivery_fee']),
                               grandTotal: Fmt.toDouble(fullOrder['total_amount'] ?? total),
                               paidAmount: Fmt.toDouble(fullOrder['paid_amount'] ?? fullOrder['prepaid_paid'] ?? paid),
@@ -376,7 +389,7 @@ class _OrdersScreenState extends State<OrdersScreen> with SingleTickerProviderSt
                               statusText: (fullOrder['status'] ?? status).toString(),
                               items: orderItems,
                               subTotal: Fmt.toDouble(fullOrder['subtotal'] ?? total),
-                              discount: Fmt.toDouble(fullOrder['discount']),
+                              discount: _resolveOrderDiscount(fullOrder),
                               deliveryFee: Fmt.toDouble(fullOrder['delivery_fee']),
                               grandTotal: Fmt.toDouble(fullOrder['total_amount'] ?? total),
                               paidAmount: Fmt.toDouble(fullOrder['paid_amount'] ?? fullOrder['prepaid_paid'] ?? paid),
@@ -409,7 +422,7 @@ class _OrdersScreenState extends State<OrdersScreen> with SingleTickerProviderSt
                               statusText: (fullOrder['status'] ?? status).toString(),
                               items: orderItems,
                               subTotal: Fmt.toDouble(fullOrder['subtotal'] ?? total),
-                              discount: Fmt.toDouble(fullOrder['discount']),
+                              discount: _resolveOrderDiscount(fullOrder),
                               deliveryFee: Fmt.toDouble(fullOrder['delivery_fee']),
                               grandTotal: Fmt.toDouble(fullOrder['total_amount'] ?? total),
                               paidAmount: Fmt.toDouble(fullOrder['paid_amount'] ?? fullOrder['prepaid_paid'] ?? paid),

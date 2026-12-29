@@ -779,16 +779,38 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
     // Convert every product price, discount and line total into the selected currency
     final convertedItems = rawItemsBase.map((it) {
       final qty = Fmt.toDouble(it['quantity'], 1.0);
-      final unitBase = Fmt.toDouble(it['unit_price'] ?? it['price']);
-      final discBase = Fmt.toDouble(it['discount']);
-      final unitConv = unitBase / rate;
+      final rawUnitBase = Fmt.toDouble(it['unit_price'] ?? it['price']);
+      final origBase = Fmt.toDouble(it['original_price'] ?? it['price_before_discount'] ?? it['list_price'] ?? it['base_price']);
+      final expUnitDisc = Fmt.toDouble(it['discount'] ?? it['item_discount'] ?? it['unit_discount'] ?? it['discount_per_unit']);
+      final expLineDisc = Fmt.toDouble(it['discount_amount'] ?? it['total_discount']);
+      final expLineTotal = Fmt.toDouble(it['line_total'] ?? it['total'] ?? it['subtotal']);
+
+      double unitBeforeBase = rawUnitBase;
+      double discBase = 0.0;
+      if (expUnitDisc > 0) {
+        unitBeforeBase = origBase > rawUnitBase ? origBase : rawUnitBase;
+        discBase = expUnitDisc;
+      } else if (expLineDisc > 0 && qty > 0) {
+        unitBeforeBase = origBase > rawUnitBase ? origBase : rawUnitBase;
+        discBase = expLineDisc / qty;
+      } else if (origBase > rawUnitBase && origBase > 0) {
+        unitBeforeBase = origBase;
+        discBase = origBase - rawUnitBase;
+      } else if (expLineTotal > 0 && qty > 0 && (rawUnitBase * qty - expLineTotal) > 0.01) {
+        unitBeforeBase = rawUnitBase;
+        discBase = (rawUnitBase * qty - expLineTotal) / qty;
+      }
+
+      final unitConv = unitBeforeBase / rate;
       final discConv = discBase / rate;
       final lineConv = (unitConv - discConv).clamp(0.0, double.infinity) * qty;
       return {
         ...it,
         'unit_price': unitConv,
         'price': unitConv,
+        'original_price': unitConv,
         'discount': discConv,
+        'item_discount': discConv,
         'line_total': lineConv,
       };
     }).toList();
@@ -3736,7 +3758,9 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                 if (e.saleMode != null && e.saleMode!.isNotEmpty) 'sale_mode': e.saleMode,
                 'quantity': e.quantity,
                 'unit_price': e.unitPrice,
+                'original_price': e.unitPrice,
                 'discount': e.discount,
+                'item_discount': e.discount,
                 'note': e.note,
                 'notes': e.note,
                 'line_total': e.netTotal,

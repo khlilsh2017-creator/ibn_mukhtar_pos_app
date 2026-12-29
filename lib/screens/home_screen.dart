@@ -6,6 +6,7 @@ import '../core/notification_service.dart';
 import '../widgets/notifications_sheet.dart';
 import 'drivers_screen.dart';
 import 'reservations_screen.dart';
+import 'products_screen.dart';
 import 'server_settings_screen.dart';
 
 class HomeScreen extends StatefulWidget {
@@ -433,6 +434,8 @@ class _HomeScreenState extends State<HomeScreen> {
                             () => widget.onOpenSale?.call()),
                         _actionTile(Icons.bookmark_added_outlined, Colors.amber.shade800, 'طلبات الحجز',
                             () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const ReservationsScreen()))),
+                        _actionTile(Icons.inventory_2_outlined, const Color(0xFF16A34A), 'قائمة المنتجات',
+                            () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const ProductsScreen()))),
                       ],
                     ),
                     const SizedBox(height: 20),

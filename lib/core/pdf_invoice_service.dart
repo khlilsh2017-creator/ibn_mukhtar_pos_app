@@ -446,17 +446,37 @@ class PdfInvoiceService {
     final normalizedItems = <Map<String, dynamic>>[];
     for (final it in items) {
       final qty = Fmt.toDouble(it['quantity'] ?? it['qty'], 1);
-      final unitPrice = Fmt.toDouble(it['unit_price'] ?? it['price']);
-      final itemDiscPerUnit = Fmt.toDouble(it['discount'] ?? it['item_discount'] ?? it['discount_amount']);
+      final rawUnit = Fmt.toDouble(it['unit_price'] ?? it['price']);
+      final origPrice = Fmt.toDouble(it['original_price'] ?? it['price_before_discount'] ?? it['list_price'] ?? it['base_price']);
+      final explicitUnitDisc = Fmt.toDouble(it['discount'] ?? it['item_discount'] ?? it['unit_discount'] ?? it['discount_per_unit']);
+      final explicitLineDisc = Fmt.toDouble(it['discount_amount'] ?? it['total_discount']);
+      final explicitTotal = Fmt.toDouble(it['line_total'] ?? it['total'] ?? it['subtotal']);
+
+      double priceBefore = rawUnit;
+      double itemDiscPerUnit = 0.0;
+      if (explicitUnitDisc > 0) {
+        priceBefore = origPrice > rawUnit ? origPrice : rawUnit;
+        itemDiscPerUnit = explicitUnitDisc;
+      } else if (explicitLineDisc > 0 && qty > 0) {
+        priceBefore = origPrice > rawUnit ? origPrice : rawUnit;
+        itemDiscPerUnit = explicitLineDisc / qty;
+      } else if (origPrice > rawUnit && origPrice > 0) {
+        priceBefore = origPrice;
+        itemDiscPerUnit = origPrice - rawUnit;
+      } else if (explicitTotal > 0 && qty > 0 && (rawUnit * qty - explicitTotal) > 0.01) {
+        priceBefore = rawUnit;
+        itemDiscPerUnit = (rawUnit * qty - explicitTotal) / qty;
+      }
+
+      final netUnit = (priceBefore - itemDiscPerUnit).clamp(0.0, double.infinity);
       final itemDiscTotal = itemDiscPerUnit * qty;
       if (itemDiscPerUnit > 0) {
         hasAnyItemDiscount = true;
         sumItemDiscounts += itemDiscTotal;
       }
-      final grossLine = qty * unitPrice;
+      final grossLine = qty * priceBefore;
       grossItemsSubtotal += grossLine;
-      final explicitTotal = Fmt.toDouble(it['line_total'] ?? it['total'] ?? it['subtotal']);
-      final lineTotal = explicitTotal > 0 ? explicitTotal : (grossLine - itemDiscTotal).clamp(0.0, double.infinity);
+      final lineTotal = explicitTotal > 0 ? explicitTotal : (netUnit * qty).clamp(0.0, double.infinity);
 
       final rawName = cleanText(it['product_name'] ?? it['name'] ?? 'صنف');
       final variant = cleanText(it['variant_label'] ?? it['variant_name'] ?? '');
@@ -470,10 +490,10 @@ class PdfInvoiceService {
         'name': displaySuffix.isNotEmpty ? '$rawName ($displaySuffix)' : rawName,
         'note': itemNote,
         'qty': qty,
-        'unit_price': unitPrice,
+        'unit_price': priceBefore,
         'item_disc_unit': itemDiscPerUnit,
         'item_disc_total': itemDiscTotal,
-        'net_unit_price': (unitPrice - itemDiscPerUnit).clamp(0.0, double.infinity),
+        'net_unit_price': netUnit,
         'line_total': lineTotal,
       });
     }
