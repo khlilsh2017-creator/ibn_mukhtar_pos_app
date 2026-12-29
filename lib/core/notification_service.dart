@@ -7,10 +7,25 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'api_client.dart';
 import '../widgets/store_inbox_view.dart';
 
+const String _kShownNotifIdsPrefKey = 'pos_shown_notif_ids_v1';
+const int _kMaxPersistedShownIds = 200;
+
 @pragma('vm:entry-point')
 Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
   try {
     await Firebase.initializeApp();
+    final serverNotifId = (message.data['notif_id'] ?? '').toString().trim();
+    if (serverNotifId.isNotEmpty) {
+      final prefs = await SharedPreferences.getInstance();
+      final list = List<String>.from(prefs.getStringList(_kShownNotifIdsPrefKey) ?? const []);
+      if (!list.contains(serverNotifId)) {
+        list.add(serverNotifId);
+        final trimmed = list.length > _kMaxPersistedShownIds
+            ? list.sublist(list.length - _kMaxPersistedShownIds)
+            : list;
+        await prefs.setStringList(_kShownNotifIdsPrefKey, trimmed);
+      }
+    }
   } catch (_) {}
 }
 
@@ -62,9 +77,15 @@ class NotificationService extends ChangeNotifier {
   void Function(String? payload)? onNotificationTap;
 
   static const String _kDismissedIdsKey = 'pos_dismissed_notif_ids';
+  static const String _kShownIdsKey = _kShownNotifIdsPrefKey;
+  static const Duration _fingerprintWindow = Duration(seconds: 90);
+
   final FlutterLocalNotificationsPlugin _plugin = FlutterLocalNotificationsPlugin();
   final Set<String> _shownLocalIds = {};
+  final List<String> _shownIdsOrder = [];
+  final Map<String, DateTime> _recentContentFingerprints = {};
   final Set<String> _dismissedIds = {};
+  bool _shownLoaded = false;
   bool _dismissedLoaded = false;
   List<AppNotification> _items = [];
   Timer? _timer;
@@ -81,8 +102,100 @@ class NotificationService extends ChangeNotifier {
   String? get fcmToken => _fcmToken;
   bool get fcmRegistered => _fcmRegistered;
 
+  static String _contentFingerprint(String title, String body) =>
+      '${title.trim()}|${body.trim()}';
+
+  void _pruneFingerprints() {
+    final now = DateTime.now();
+    _recentContentFingerprints.removeWhere(
+      (_, ts) => now.difference(ts) > _fingerprintWindow,
+    );
+  }
+
+  Future<void> _ensureShownLoaded({bool forceReload = false}) async {
+    if (_shownLoaded && !forceReload) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (forceReload) {
+        await prefs.reload();
+      }
+      final saved = prefs.getStringList(_kShownIdsKey) ?? const [];
+      for (final id in saved) {
+        final clean = id.trim();
+        if (clean.isNotEmpty && _shownLocalIds.add(clean)) {
+          _shownIdsOrder.add(clean);
+        }
+      }
+      if (_shownIdsOrder.length > _kMaxPersistedShownIds) {
+        final excess = _shownIdsOrder.length - _kMaxPersistedShownIds;
+        final removed = _shownIdsOrder.sublist(0, excess);
+        _shownIdsOrder.removeRange(0, excess);
+        for (final r in removed) {
+          _shownLocalIds.remove(r);
+        }
+      }
+    } catch (_) {}
+    _shownLoaded = true;
+  }
+
+  Future<void> _persistShownIds() async {
+    try {
+      if (_shownIdsOrder.length > _kMaxPersistedShownIds) {
+        final excess = _shownIdsOrder.length - _kMaxPersistedShownIds;
+        final removed = _shownIdsOrder.sublist(0, excess);
+        _shownIdsOrder.removeRange(0, excess);
+        for (final r in removed) {
+          _shownLocalIds.remove(r);
+        }
+      }
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setStringList(_kShownIdsKey, List<String>.from(_shownIdsOrder));
+    } catch (_) {}
+  }
+
+  bool _isDuplicateNotification({
+    String? notifId,
+    required String title,
+    required String body,
+  }) {
+    _pruneFingerprints();
+    final cleanId = (notifId ?? '').trim();
+    if (cleanId.isNotEmpty && _shownLocalIds.contains(cleanId)) {
+      return true;
+    }
+    final fp = _contentFingerprint(title, body);
+    if (fp != '|' && _recentContentFingerprints.containsKey(fp)) {
+      return true;
+    }
+    return false;
+  }
+
+  Future<void> _recordShownNotification({
+    String? notifId,
+    required String title,
+    required String body,
+    bool persist = true,
+  }) async {
+    bool idAdded = false;
+    final cleanId = (notifId ?? '').trim();
+    if (cleanId.isNotEmpty && _shownLocalIds.add(cleanId)) {
+      _shownIdsOrder.add(cleanId);
+      idAdded = true;
+    }
+    final fp = _contentFingerprint(title, body);
+    if (fp != '|') {
+      _recentContentFingerprints[fp] = DateTime.now();
+    }
+    if (persist && idAdded) {
+      await _persistShownIds();
+    }
+  }
+
   Future<void> init() async {
     if (_initialized) return;
+    await _ensureShownLoaded();
+    await _ensureDismissedLoaded();
+
     const androidInit = AndroidInitializationSettings('@mipmap/ic_launcher');
     const settings = InitializationSettings(android: androidInit);
     try {
@@ -132,7 +245,11 @@ class NotificationService extends ChangeNotifier {
         sound: true,
       );
 
-      FirebaseMessaging.onMessage.listen((RemoteMessage msg) {
+      FirebaseMessaging.onMessage.listen((RemoteMessage msg) async {
+        await _ensureShownLoaded();
+        final serverNotifId = (msg.data['notif_id'] ?? '').toString().trim();
+        final notifType = (msg.data['type'] ?? '').toString().trim();
+        final notifTag = (msg.data['tag'] ?? '').toString().trim();
         final title = msg.notification?.title ??
             (msg.data['title']?.toString()) ??
             'إدارة لمسات منزلية';
@@ -140,25 +257,70 @@ class NotificationService extends ChangeNotifier {
             (msg.data['body']?.toString()) ??
             (msg.data['message']?.toString()) ??
             '';
-        final msgId = msg.messageId ?? '${title}_${body}_${DateTime.now().millisecondsSinceEpoch}';
-        _showRawBanner(msgId, title, body);
+
+        final effectiveKey = serverNotifId.isNotEmpty
+            ? serverNotifId
+            : (msg.messageId ?? '${title}_${body}_${DateTime.now().millisecondsSinceEpoch}');
+
+        if (!_isDuplicateNotification(notifId: serverNotifId, title: title, body: body)) {
+          await _recordShownNotification(
+            notifId: serverNotifId.isNotEmpty ? serverNotifId : effectiveKey,
+            title: title,
+            body: body,
+          );
+          await _showRawBanner(
+            effectiveKey,
+            title,
+            body,
+            isStoreOrder: notifType == 'store_order',
+            payload: notifType.isNotEmpty ? notifType : null,
+            tag: notifTag.isNotEmpty ? notifTag : (serverNotifId.isNotEmpty ? serverNotifId : null),
+          );
+        }
+
+        if (notifType == 'store_order') {
+          unawaited(StoreInboxController.instance.refreshPendingCount());
+        }
         if (ApiClient.instance.isLoggedIn) {
-          refresh(silent: true);
+          unawaited(refresh(silent: true));
         }
       });
 
-      FirebaseMessaging.onMessageOpenedApp.listen((RemoteMessage msg) {
+      // Do NOT show a duplicate local banner here — Android already displayed the FCM notification.
+      FirebaseMessaging.onMessageOpenedApp.listen((RemoteMessage msg) async {
+        await _ensureShownLoaded(forceReload: true);
+        final serverNotifId = (msg.data['notif_id'] ?? '').toString().trim();
+        final title = msg.notification?.title ?? (msg.data['title']?.toString()) ?? '';
+        final body = msg.notification?.body ?? (msg.data['body']?.toString()) ?? (msg.data['message']?.toString()) ?? '';
+        await _recordShownNotification(
+          notifId: serverNotifId,
+          title: title,
+          body: body,
+        );
         final t = (msg.data['type'] ?? '').toString();
         if (t == 'store_order') {
           onNotificationTap?.call('store_order');
         }
         if (ApiClient.instance.isLoggedIn) {
-          refresh(silent: true);
+          unawaited(refresh(silent: true));
         }
       });
 
+      final initialMsg = await fcm.getInitialMessage();
+      if (initialMsg != null) {
+        final serverNotifId = (initialMsg.data['notif_id'] ?? '').toString().trim();
+        final title = initialMsg.notification?.title ?? (initialMsg.data['title']?.toString()) ?? '';
+        final body = initialMsg.notification?.body ?? (initialMsg.data['body']?.toString()) ?? '';
+        await _recordShownNotification(
+          notifId: serverNotifId,
+          title: title,
+          body: body,
+        );
+      }
+
       fcm.onTokenRefresh.listen((newToken) {
         _fcmToken = newToken;
+        _fcmRegistered = false;
         if (ApiClient.instance.isLoggedIn) {
           registerFcmToken(forcedToken: newToken);
         }
@@ -171,8 +333,9 @@ class NotificationService extends ChangeNotifier {
   Future<void> registerFcmToken({String? forcedToken}) async {
     if (!ApiClient.instance.isLoggedIn) return;
     try {
-      final token = forcedToken ?? await FirebaseMessaging.instance.getToken();
-      if (token == null || token.trim().isEmpty) return;
+      final token = (forcedToken ?? await FirebaseMessaging.instance.getToken())?.trim();
+      if (token == null || token.isEmpty) return;
+      if (_fcmRegistered && _fcmToken == token && forcedToken == null) return;
       _fcmToken = token;
       await ApiClient.instance.post('/api/register-admin-fcm-token', {
         'token': token,
@@ -237,6 +400,8 @@ class NotificationService extends ChangeNotifier {
   Future<void> refresh({bool silent = false}) async {
     if (!ApiClient.instance.isLoggedIn) return;
     await _ensureDismissedLoaded();
+    // Reload persisted shown IDs so IDs recorded by the background FCM isolate are visible here.
+    await _ensureShownLoaded(forceReload: !_firstFetchDone);
     if (!silent) {
       _loading = true;
       notifyListeners();
@@ -248,22 +413,40 @@ class NotificationService extends ChangeNotifier {
           .where((n) => n.id.isEmpty || !_dismissedIds.contains(n.id))
           .toList();
 
-      // Trigger local Android system notifications for brand-new unread items
+      // Trigger local Android system notifications ONLY for genuinely unseen unread items
       bool sawStoreOrder = false;
+      bool shownChanged = false;
       for (final n in list) {
         if (n.type == 'store_order') sawStoreOrder = true;
-        if (!n.isRead && n.id.isNotEmpty && !_shownLocalIds.contains(n.id)) {
-          _shownLocalIds.add(n.id);
-          if (_firstFetchDone) {
-            await _showRawBanner(
-              n.id,
-              n.title,
-              n.body,
-              isStoreOrder: n.type == 'store_order',
-              payload: n.type,
+        if (!n.isRead && n.id.isNotEmpty) {
+          final isDup = _isDuplicateNotification(
+            notifId: n.id,
+            title: n.title,
+            body: n.body,
+          );
+          if (!isDup) {
+            await _recordShownNotification(
+              notifId: n.id,
+              title: n.title,
+              body: n.body,
+              persist: false,
             );
+            shownChanged = true;
+            if (_firstFetchDone) {
+              await _showRawBanner(
+                n.id,
+                n.title,
+                n.body,
+                isStoreOrder: n.type == 'store_order',
+                payload: n.type,
+                tag: n.id,
+              );
+            }
           }
         }
+      }
+      if (shownChanged) {
+        await _persistShownIds();
       }
       if (sawStoreOrder) {
         unawaited(StoreInboxController.instance.refreshPendingCount());
@@ -283,6 +466,7 @@ class NotificationService extends ChangeNotifier {
     String body, {
     bool isStoreOrder = false,
     String? payload,
+    String? tag,
   }) async {
     try {
       final androidDetails = AndroidNotificationDetails(
@@ -294,6 +478,7 @@ class NotificationService extends ChangeNotifier {
         playSound: true,
         enableVibration: true,
         ticker: isStoreOrder ? 'طلب متجر إلكتروني جديد' : null,
+        tag: tag,
       );
       await _plugin.show(
         key.hashCode & 0x7FFFFFFF,

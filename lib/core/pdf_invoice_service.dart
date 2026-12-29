@@ -335,21 +335,55 @@ class PdfInvoiceService {
     );
   }
 
-  static pw.Widget _buildFooter() {
+  static pw.Widget _buildFooter({int? pageNumber, int? pagesCount}) {
     final customFooter = cleanText(ApiClient.instance.invoiceFooter);
     final shopName = cleanText(ApiClient.instance.shopName).isNotEmpty
         ? cleanText(ApiClient.instance.shopName)
         : 'لمسات منزلية';
+    final footerText = customFooter.isNotEmpty ? customFooter : 'شكراً لتعاملكم مع $shopName';
+    final isMulti = pageNumber != null && pagesCount != null && pagesCount > 1;
+    final hasNext = isMulti && pageNumber < pagesCount;
+
     return pw.Column(
+      mainAxisSize: pw.MainAxisSize.min,
       children: [
-        pw.Divider(color: PdfColor.fromHex('#CBD5E1'), thickness: 0.7),
-        pw.SizedBox(height: 4),
-        pw.Center(
-          child: pw.Text(
-            customFooter.isNotEmpty ? customFooter : 'شكراً لتعاملكم مع $shopName',
-            style: pw.TextStyle(fontSize: 9.5, color: PdfColor.fromHex('#64748B')),
+        pw.SizedBox(height: 6),
+        pw.Divider(color: PdfColor.fromHex('#CBD5E1'), thickness: 0.7, height: 8),
+        if (isMulti)
+          pw.Row(
+            mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+            children: [
+              pw.Text(
+                footerText,
+                style: pw.TextStyle(fontSize: 8.8, color: PdfColor.fromHex('#64748B')),
+              ),
+              pw.Container(
+                padding: const pw.EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                decoration: pw.BoxDecoration(
+                  color: _brandNavySoft,
+                  borderRadius: pw.BorderRadius.circular(4),
+                  border: pw.Border.all(color: _brandNavyBorder, width: 0.6),
+                ),
+                child: pw.Text(
+                  hasNext
+                      ? 'صفحة $pageNumber من $pagesCount  •  يتبع في الصفحة التالية'
+                      : 'صفحة $pageNumber من $pagesCount',
+                  style: pw.TextStyle(
+                    fontSize: 8.5,
+                    fontWeight: pw.FontWeight.bold,
+                    color: _brandNavyDark,
+                  ),
+                ),
+              ),
+            ],
+          )
+        else
+          pw.Center(
+            child: pw.Text(
+              footerText,
+              style: pw.TextStyle(fontSize: 9.2, color: PdfColor.fromHex('#64748B')),
+            ),
           ),
-        ),
       ],
     );
   }
@@ -435,6 +469,7 @@ class PdfInvoiceService {
         'unit_price': unitPrice,
         'item_disc_unit': itemDiscPerUnit,
         'item_disc_total': itemDiscTotal,
+        'net_unit_price': (unitPrice - itemDiscPerUnit).clamp(0.0, double.infinity),
         'line_total': lineTotal,
       });
     }
@@ -458,7 +493,7 @@ class PdfInvoiceService {
       pw.MultiPage(
         pageTheme: pw.PageTheme(
           pageFormat: PdfPageFormat.a4,
-          margin: const pw.EdgeInsets.all(24),
+          margin: const pw.EdgeInsets.fromLTRB(20, 18, 20, 18),
           textDirection: pw.TextDirection.rtl,
           theme: theme,
           buildBackground: (_) => pw.FullPage(
@@ -466,20 +501,29 @@ class PdfInvoiceService {
             child: pw.Container(color: PdfColors.white),
           ),
         ),
+        header: (ctx) => pw.Column(
+          mainAxisSize: pw.MainAxisSize.min,
+          children: [
+            _buildHeader(
+              title: ctx.pageNumber > 1 ? '$title (تابع - صفحة ${ctx.pageNumber})' : title,
+              refNumber: resolvedRef,
+              date: resolvedDate,
+              badgeText: resolvedStatus,
+            ),
+            pw.SizedBox(height: 8),
+          ],
+        ),
+        footer: (ctx) => _buildFooter(
+          pageNumber: ctx.pageNumber,
+          pagesCount: ctx.pagesCount,
+        ),
         build: (ctx) => [
-          _buildHeader(
-            title: title,
-            refNumber: resolvedRef,
-            date: resolvedDate,
-            badgeText: resolvedStatus,
-          ),
-          pw.SizedBox(height: 12),
 
           // Customer & Order Info Box
           if (infoRows.isNotEmpty) ...[
             pw.Container(
               width: double.infinity,
-              padding: const pw.EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              padding: const pw.EdgeInsets.symmetric(horizontal: 12, vertical: 7),
               decoration: pw.BoxDecoration(
                 color: PdfColors.white,
                 borderRadius: pw.BorderRadius.circular(8),
@@ -521,7 +565,7 @@ class PdfInvoiceService {
                     .toList(),
               ),
             ),
-            pw.SizedBox(height: 12),
+            pw.SizedBox(height: 8),
           ],
 
           // Items Table (pw.Table lays out columns L->R, so reversed order renders RTL: # -> الصنف -> الكمية -> السعر -> [الخصم] -> الإجمالي)
@@ -529,12 +573,13 @@ class PdfInvoiceService {
             border: pw.TableBorder.all(color: _brandNavyBorder, width: 0.7),
             columnWidths: hasAnyItemDiscount
                 ? const {
-                    0: pw.FixedColumnWidth(76),
-                    1: pw.FixedColumnWidth(64),
-                    2: pw.FixedColumnWidth(64),
-                    3: pw.FixedColumnWidth(48),
-                    4: pw.FlexColumnWidth(3.5),
-                    5: pw.FixedColumnWidth(26),
+                    0: pw.FixedColumnWidth(66),
+                    1: pw.FixedColumnWidth(58),
+                    2: pw.FixedColumnWidth(52),
+                    3: pw.FixedColumnWidth(58),
+                    4: pw.FixedColumnWidth(38),
+                    5: pw.FlexColumnWidth(3.2),
+                    6: pw.FixedColumnWidth(22),
                   }
                 : const {
                     0: pw.FixedColumnWidth(84),
@@ -545,14 +590,16 @@ class PdfInvoiceService {
                   },
             children: [
               pw.TableRow(
+                repeat: true,
                 decoration: pw.BoxDecoration(
                   color: _brandNavy,
                   border: pw.Border(bottom: pw.BorderSide(color: _brandOrange, width: 2.0)),
                 ),
                 children: [
                   _th('الإجمالي'),
+                  if (hasAnyItemDiscount) _th('السعر بعد الخصم'),
                   if (hasAnyItemDiscount) _th('الخصم'),
-                  _th('السعر'),
+                  _th(hasAnyItemDiscount ? 'السعر قبل الخصم' : 'السعر'),
                   _th('الكمية'),
                   _th('الصنف والتفاصيل'),
                   _th('#'),
@@ -562,6 +609,7 @@ class PdfInvoiceService {
                 pw.TableRow(
                   children: [
                     _td('-', align: pw.TextAlign.center),
+                    if (hasAnyItemDiscount) _td('-', align: pw.TextAlign.center),
                     if (hasAnyItemDiscount) _td('-', align: pw.TextAlign.center),
                     _td('-', align: pw.TextAlign.center),
                     _td('-', align: pw.TextAlign.center),
@@ -575,22 +623,30 @@ class PdfInvoiceService {
                   final it = entry.value;
                   final isEven = idx % 2 == 0;
                   final note = (it['note'] ?? '').toString();
-                  final discTotal = (it['item_disc_total'] as double);
+                  final discUnit = (it['item_disc_unit'] as double);
+                  final netUnit = (it['net_unit_price'] as double);
                   return pw.TableRow(
                     decoration: isEven ? pw.BoxDecoration(color: _brandNavySoft) : const pw.BoxDecoration(color: PdfColors.white),
                     children: [
                       _td(Fmt.money(it['line_total'], symbol: ''), align: pw.TextAlign.center, bold: true, color: _brandNavyDark),
                       if (hasAnyItemDiscount)
                         _td(
-                          discTotal > 0 ? '-${Fmt.money(discTotal, symbol: '')}' : '-',
+                          Fmt.money(netUnit, symbol: ''),
                           align: pw.TextAlign.center,
-                          color: discTotal > 0 ? PdfColor.fromHex('#B91C1C') : null,
+                          bold: true,
+                          color: discUnit > 0 ? PdfColor.fromHex('#15803D') : _brandNavyDark,
+                        ),
+                      if (hasAnyItemDiscount)
+                        _td(
+                          discUnit > 0 ? '-${Fmt.money(discUnit, symbol: '')}' : '-',
+                          align: pw.TextAlign.center,
+                          color: discUnit > 0 ? PdfColor.fromHex('#B91C1C') : null,
                         ),
                       _td(Fmt.money(it['unit_price'], symbol: ''), align: pw.TextAlign.center),
                       _td(Fmt.qty(it['qty']), align: pw.TextAlign.center),
                       pw.Container(
                         alignment: pw.Alignment.centerRight,
-                        padding: const pw.EdgeInsets.symmetric(horizontal: 7, vertical: 6),
+                        padding: const pw.EdgeInsets.symmetric(horizontal: 7, vertical: 4.5),
                         child: pw.Column(
                           crossAxisAlignment: pw.CrossAxisAlignment.start,
                           mainAxisSize: pw.MainAxisSize.min,
@@ -624,21 +680,23 @@ class PdfInvoiceService {
                 }),
             ],
           ),
-          pw.SizedBox(height: 14),
+          pw.SizedBox(height: 10),
 
-          // Totals Card
-          pw.Align(
-            alignment: pw.Alignment.centerLeft,
-            child: pw.Container(
-              width: 270,
-              padding: const pw.EdgeInsets.all(12),
-              decoration: pw.BoxDecoration(
-                color: _brandNavySoft,
-                borderRadius: pw.BorderRadius.circular(8),
-                border: pw.Border.all(color: _brandNavyBorder, width: 1.0),
-              ),
-              child: pw.Column(
-                children: [
+          // Totals Card (wrapped in pw.Row so it NEVER splits vertically across two pages)
+          pw.Row(
+            mainAxisAlignment: pw.MainAxisAlignment.end,
+            children: [
+              pw.Container(
+                width: 270,
+                padding: const pw.EdgeInsets.all(10),
+                decoration: pw.BoxDecoration(
+                  color: _brandNavySoft,
+                  borderRadius: pw.BorderRadius.circular(8),
+                  border: pw.Border.all(color: _brandNavyBorder, width: 1.0),
+                ),
+                child: pw.Column(
+                  mainAxisSize: pw.MainAxisSize.min,
+                  children: [
                   _sumRow(
                     totalAllDiscounts > 0 ? 'المجموع قبل الخصم' : 'المجموع',
                     Fmt.money(displayGrossSubtotal, currency: currLabel),
@@ -661,9 +719,10 @@ class PdfInvoiceService {
                     _sumRow('المدفوع', Fmt.money(resolvedPaid, currency: currLabel), valueColor: PdfColor.fromHex('#15803D')),
                     _sumRow('المتبقي', Fmt.money((resolvedTotal - resolvedPaid).clamp(0, double.infinity), currency: currLabel), bold: true),
                   ],
-                ],
+                  ],
+                ),
               ),
-            ),
+            ],
           ),
 
           // Order Notes Box (hidden by default unless enabled in settings)
@@ -716,8 +775,6 @@ class PdfInvoiceService {
             ),
           ],
 
-          pw.SizedBox(height: 16),
-          _buildFooter(),
         ],
       ),
     );

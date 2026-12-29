@@ -516,9 +516,7 @@ class _ReservationsScreenState extends State<ReservationsScreen>
           context: context,
           builder: (ctx) => AlertDialog(
             title: const Text('تجاوز حد الحجز المسموح'),
-            content: Text('${e.message}
-
-هل تريد تجاوز الحد وحفظ الحجز رغم ذلك؟'),
+            content: Text('${e.message}\n\nهل تريد تجاوز الحد وحفظ الحجز رغم ذلك؟'),
             actions: [
               TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('إلغاء')),
               ElevatedButton(
