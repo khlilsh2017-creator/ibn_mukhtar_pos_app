@@ -1239,6 +1239,55 @@ class ApiClient extends ChangeNotifier {
     throw ApiException(0, 'تعذر الاتصال بالخادم');
   }
 
+  Future<dynamic> delete(
+    String path, {
+    String? operationId,
+    bool bypassCircuit = false,
+  }) async {
+    if (!bypassCircuit && isCircuitOpen) {
+      throw ApiException(503, 'الخادم غير متصل حالياً — تعذر تنفيذ الحذف');
+    }
+
+    String currentBase = activeBaseUrl;
+    for (int attempt = 0; attempt < 2; attempt++) {
+      final uri = _buildUri(path, null, currentBase);
+      final isLanBase = currentBase == _normalizeBaseUrl(_lanUrl);
+      try {
+        final res = await _http
+            .delete(uri, headers: _headers(operationId: operationId))
+            .timeout(Duration(seconds: isLanBase ? 12 : 16));
+
+        if (_isServerDownStatus(res.statusCode)) {
+          if (attempt == 0 && _connectionMode == ConnectionMode.auto && isLanBase) {
+            currentBase = _normalizeBaseUrl(_tunnelUrl);
+            continue;
+          }
+          _tripCircuitBreaker();
+          throw ApiException(res.statusCode, 'الخادم غير متاح حالياً (${res.statusCode})');
+        }
+
+        _resetCircuitBreaker(currentBase);
+        return _handleResponse(res);
+      } on SocketException catch (e) {
+        if (attempt == 0 && _connectionMode == ConnectionMode.auto && isLanBase) {
+          currentBase = _normalizeBaseUrl(_tunnelUrl);
+          continue;
+        }
+        _tripCircuitBreaker();
+        throw ApiException(0, 'تعذر الاتصال بالخادم: $e');
+      } on TimeoutException {
+        _tripCircuitBreaker();
+        throw ApiException(408, 'انتهت مهلة الحذف');
+      } catch (e) {
+        if (e is ApiException) rethrow;
+        _tripCircuitBreaker();
+        throw ApiException(0, 'خطأ في الاتصال بالخادم: $e');
+      }
+    }
+    _tripCircuitBreaker();
+    throw ApiException(0, 'تعذر الاتصال بالخادم');
+  }
+
   dynamic _handleResponse(http.Response res) {
     final decoded = _tryDecode(res.body);
     if (res.statusCode >= 200 && res.statusCode < 300) return decoded;
