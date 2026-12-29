@@ -572,26 +572,19 @@ class PdfInvoiceService {
             pw.SizedBox(height: 8),
           ],
 
-          // Items Table (pw.Table lays out columns L->R, so reversed order renders RTL: # -> الصنف -> الكمية -> السعر -> [الخصم] -> الإجمالي)
+          // Items Table (pw.Table lays out columns L->R, so reversed order renders RTL:
+          // # | الصنف والتفاصيل | الكمية | السعر قبل الخصم | الخصم | السعر بعد الخصم | الإجمالي)
           pw.Table(
             border: pw.TableBorder.all(color: _brandNavyBorder, width: 0.7),
-            columnWidths: hasAnyItemDiscount
-                ? const {
-                    0: pw.FixedColumnWidth(66),
-                    1: pw.FixedColumnWidth(58),
-                    2: pw.FixedColumnWidth(52),
-                    3: pw.FixedColumnWidth(58),
-                    4: pw.FixedColumnWidth(38),
-                    5: pw.FlexColumnWidth(3.2),
-                    6: pw.FixedColumnWidth(22),
-                  }
-                : const {
-                    0: pw.FixedColumnWidth(84),
-                    1: pw.FixedColumnWidth(72),
-                    2: pw.FixedColumnWidth(54),
-                    3: pw.FlexColumnWidth(4),
-                    4: pw.FixedColumnWidth(28),
-                  },
+            columnWidths: const {
+              0: pw.FixedColumnWidth(66),
+              1: pw.FixedColumnWidth(58),
+              2: pw.FixedColumnWidth(52),
+              3: pw.FixedColumnWidth(58),
+              4: pw.FixedColumnWidth(38),
+              5: pw.FlexColumnWidth(3.2),
+              6: pw.FixedColumnWidth(22),
+            },
             children: [
               pw.TableRow(
                 repeat: true,
@@ -601,9 +594,9 @@ class PdfInvoiceService {
                 ),
                 children: [
                   _th('الإجمالي'),
-                  if (hasAnyItemDiscount) _th('السعر بعد الخصم'),
-                  if (hasAnyItemDiscount) _th('الخصم'),
-                  _th(hasAnyItemDiscount ? 'السعر قبل الخصم' : 'السعر'),
+                  _th('السعر بعد الخصم'),
+                  _th('الخصم'),
+                  _th('السعر قبل الخصم'),
                   _th('الكمية'),
                   _th('الصنف والتفاصيل'),
                   _th('#'),
@@ -613,8 +606,8 @@ class PdfInvoiceService {
                 pw.TableRow(
                   children: [
                     _td('-', align: pw.TextAlign.center),
-                    if (hasAnyItemDiscount) _td('-', align: pw.TextAlign.center),
-                    if (hasAnyItemDiscount) _td('-', align: pw.TextAlign.center),
+                    _td('-', align: pw.TextAlign.center),
+                    _td('-', align: pw.TextAlign.center),
                     _td('-', align: pw.TextAlign.center),
                     _td('-', align: pw.TextAlign.center),
                     _td('لا توجد أصناف مسجلة في هذه الفاتورة', align: pw.TextAlign.right),
@@ -633,19 +626,17 @@ class PdfInvoiceService {
                     decoration: isEven ? pw.BoxDecoration(color: _brandNavySoft) : const pw.BoxDecoration(color: PdfColors.white),
                     children: [
                       _td(Fmt.money(it['line_total'], symbol: ''), align: pw.TextAlign.center, bold: true, color: _brandNavyDark),
-                      if (hasAnyItemDiscount)
-                        _td(
-                          Fmt.money(netUnit, symbol: ''),
-                          align: pw.TextAlign.center,
-                          bold: true,
-                          color: discUnit > 0 ? PdfColor.fromHex('#15803D') : _brandNavyDark,
-                        ),
-                      if (hasAnyItemDiscount)
-                        _td(
-                          discUnit > 0 ? '-${Fmt.money(discUnit, symbol: '')}' : '-',
-                          align: pw.TextAlign.center,
-                          color: discUnit > 0 ? PdfColor.fromHex('#B91C1C') : null,
-                        ),
+                      _td(
+                        Fmt.money(netUnit, symbol: ''),
+                        align: pw.TextAlign.center,
+                        bold: true,
+                        color: discUnit > 0 ? PdfColor.fromHex('#15803D') : _brandNavyDark,
+                      ),
+                      _td(
+                        discUnit > 0 ? '-${Fmt.money(discUnit, symbol: '')}' : '0',
+                        align: pw.TextAlign.center,
+                        color: discUnit > 0 ? PdfColor.fromHex('#B91C1C') : null,
+                      ),
                       _td(Fmt.money(it['unit_price'], symbol: ''), align: pw.TextAlign.center),
                       _td(Fmt.qty(it['qty']), align: pw.TextAlign.center),
                       pw.Container(
@@ -1119,6 +1110,7 @@ class PdfInvoiceService {
 
   static Future<Uint8List> buildVoucherPdf({
     required String title,
+    String? refNumber,
     required String partyLabel,
     required String partyName,
     String? partyPhone,
@@ -1164,6 +1156,7 @@ class PdfInvoiceService {
           children: [
             _buildHeader(
               title: title,
+              refNumber: refNumber,
               date: resolvedDate,
             ),
             pw.SizedBox(height: 14),
