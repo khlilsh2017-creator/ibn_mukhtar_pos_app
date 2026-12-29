@@ -460,10 +460,14 @@ class PdfInvoiceService {
 
       final rawName = cleanText(it['product_name'] ?? it['name'] ?? 'صنف');
       final variant = cleanText(it['variant_label'] ?? it['variant_name'] ?? '');
+      final saleMode = (it['sale_mode'] ?? '').toString().trim().toLowerCase();
+      final displaySuffix = variant.isNotEmpty
+          ? variant
+          : (saleMode == 'full_set' ? 'طقم كامل' : '');
       final itemNote = cleanText(it['note'] ?? it['notes'] ?? it['product_note'] ?? '');
 
       normalizedItems.add({
-        'name': variant.isNotEmpty ? '$rawName ($variant)' : rawName,
+        'name': displaySuffix.isNotEmpty ? '$rawName ($displaySuffix)' : rawName,
         'note': itemNote,
         'qty': qty,
         'unit_price': unitPrice,

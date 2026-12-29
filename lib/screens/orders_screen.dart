@@ -302,7 +302,19 @@ class _OrdersScreenState extends State<OrdersScreen> with SingleTickerProviderSt
                           child: Row(
                             mainAxisAlignment: MainAxisAlignment.spaceBetween,
                             children: [
-                              Expanded(child: Text('${it['product_name'] ?? it['name'] ?? ''} × ${Fmt.money(it['quantity'])}')),
+                              Expanded(
+                                child: Text(
+                                  () {
+                                    final baseName = (it['product_name'] ?? it['name'] ?? '').toString();
+                                    final vLbl = (it['variant_label'] ?? it['variant_name'] ?? '').toString().trim();
+                                    final sMode = (it['sale_mode'] ?? '').toString().trim().toLowerCase();
+                                    final suffix = vLbl.isNotEmpty
+                                        ? ' ($vLbl)'
+                                        : (sMode == 'full_set' ? ' (طقم كامل)' : '');
+                                    return '$baseName$suffix × ${Fmt.qty(Fmt.toDouble(it['quantity'], 1))}';
+                                  }(),
+                                ),
+                              ),
                               Text(Fmt.money(Fmt.toDouble(it['unit_price']) * Fmt.toDouble(it['quantity'])),
                                   style: const TextStyle(fontWeight: FontWeight.w700)),
                             ],

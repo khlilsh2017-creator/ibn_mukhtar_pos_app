@@ -17,6 +17,7 @@ import '../widgets/notifications_sheet.dart';
 import '../widgets/image_annotator_dialog.dart';
 import '../widgets/quick_toast.dart';
 import '../widgets/store_inbox_view.dart';
+import '../widgets/product_type_badge.dart';
 import 'server_settings_screen.dart';
 
 class _OrderLine {
@@ -30,6 +31,9 @@ class _OrderLine {
   final bool isInventoried;
   final bool isBarcodeVerified;
   final bool isArchived;
+  int? variantId;
+  String? variantLabel;
+  String? saleMode;
 
   _OrderLine({
     required this.productId,
@@ -42,6 +46,9 @@ class _OrderLine {
     this.isInventoried = false,
     this.isBarcodeVerified = false,
     this.isArchived = false,
+    this.variantId,
+    this.variantLabel,
+    this.saleMode,
   });
 
   double get grossTotal => quantity * unitPrice;
@@ -59,6 +66,9 @@ class _OrderLine {
         'is_inventoried': isInventoried,
         'is_barcode_verified': isBarcodeVerified,
         'is_archived': isArchived,
+        if (variantId != null) 'variant_id': variantId,
+        if (variantLabel != null && variantLabel!.isNotEmpty) 'variant_label': variantLabel,
+        if (saleMode != null && saleMode!.isNotEmpty) 'sale_mode': saleMode,
       };
 
   factory _OrderLine.fromJson(Map<String, dynamic> j) => _OrderLine(
@@ -72,6 +82,9 @@ class _OrderLine {
         isInventoried: j['is_inventoried'] == true,
         isBarcodeVerified: j['is_barcode_verified'] == true,
         isArchived: j['is_archived'] == true,
+        variantId: j['variant_id'] != null ? Fmt.toInt(j['variant_id']) : null,
+        variantLabel: (j['variant_label'] ?? j['variant_name'])?.toString(),
+        saleMode: j['sale_mode']?.toString(),
       );
 }
 
@@ -840,6 +853,9 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
       rawItemsBase.add({
         'product_id': line.productId,
         'product_name': line.name,
+        if (line.variantId != null) 'variant_id': line.variantId,
+        if (line.variantLabel != null && line.variantLabel!.isNotEmpty) 'variant_label': line.variantLabel,
+        if (line.saleMode != null && line.saleMode!.isNotEmpty) 'sale_mode': line.saleMode,
         'quantity': line.quantity,
         'unit_price': line.unitPrice,
         'discount': line.discount,
@@ -970,15 +986,7 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
     return s == '1' || s == 'true';
   }
 
-  double _productStock(Map<String, dynamic> p) {
-    if (_isTruthyFlag(p['is_bundle']) && p['available_bundle_qty'] != null) {
-      return Fmt.toDouble(p['available_bundle_qty']);
-    }
-    if (_isTruthyFlag(p['is_set']) && p['available_sets'] != null) {
-      return Fmt.toDouble(p['available_sets']);
-    }
-    return Fmt.toDouble(p['stock_quantity'] ?? p['quantity'] ?? p['stock'] ?? 0);
-  }
+  double _productStock(Map<String, dynamic> p) => effectiveProductStock(p);
 
   static String _normAr(String s) => s
       .toLowerCase()
@@ -1003,9 +1011,81 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
     }).take(25).toList();
   }
 
-  void _addProduct(Map<String, dynamic> p) {
+  Future<void> _addProduct(Map<String, dynamic> p) async {
     final id = Fmt.toInt(p['id']);
-    final idx = _items.indexWhere((e) => e.productId == id);
+    if (id <= 0) return;
+
+    if (isTruthyFlag(p['is_set']) || isTruthyFlag(p['has_variants'])) {
+      String effectiveMode = isIndependentVariants(p) ? 'variants' : 'set';
+      try {
+        final vRes = await ApiClient.instance.get('/products/$id/variants');
+        final variants = ApiClient.extractList(vRes, ['variants', 'data', 'items']);
+        if (vRes is Map && vRes['variant_mode'] != null) {
+          final rm = vRes['variant_mode'].toString().trim().toLowerCase();
+          if (rm == 'variants' || rm == 'set') effectiveMode = rm;
+        }
+        final defPrice = (vRes is Map && vRes['default_price'] != null)
+            ? Fmt.toDouble(vRes['default_price'])
+            : null;
+        if (variants.isNotEmpty && mounted) {
+          final picked = await showProductVariantPicker(
+            context,
+            p,
+            variants: variants,
+            variantMode: effectiveMode,
+            defaultPrice: defPrice,
+            exchangeRate: _orderRate,
+            currencyCode: _orderCurrCode,
+          );
+          if (picked == null) return;
+          final sMode = (picked['sale_mode'] ?? 'size').toString();
+          final int? vid = picked['variant_id'] != null ? Fmt.toInt(picked['variant_id']) : null;
+          final vLabel = (picked['variant_label'] ?? '').toString();
+          final idx = _items.indexWhere(
+            (e) => e.productId == id && e.variantId == vid && (e.saleMode ?? '') == sMode,
+          );
+          setState(() {
+            if (idx >= 0) {
+              _items[idx].quantity += 1;
+            } else {
+              _items.add(
+                _OrderLine(
+                  productId: id,
+                  name: (p['name'] ?? '').toString(),
+                  unitPrice: Fmt.toDouble(picked['unit_price']),
+                  cost: Fmt.toDouble(picked['cost']),
+                  isInventoried: _isTruthyFlag(p['inventory_verified'] ?? p['is_stock_checked']),
+                  isBarcodeVerified: _isTruthyFlag(p['barcode_verified']),
+                  isArchived: _isTruthyFlag(p['is_archived']),
+                  variantId: vid,
+                  variantLabel: vLabel,
+                  saleMode: sMode,
+                ),
+              );
+            }
+            _searchCtrl.clear();
+          });
+          _recalcMixedFromWallet();
+          _scheduleAutoDraft();
+          return;
+        }
+        if (effectiveMode == 'variants') {
+          if (mounted) {
+            QuickToast.show(context, 'لا توجد أشكال متاحة لهذا الصنف — يتطلب اختيار شكل محدد', isError: true);
+          }
+          return;
+        }
+      } catch (_) {
+        if (effectiveMode == 'variants') {
+          if (mounted) {
+            QuickToast.show(context, 'تعذر جلب أشكال هذا الصنف — يتطلب اختيار شكل محدد', isError: true);
+          }
+          return;
+        }
+      }
+    }
+
+    final idx = _items.indexWhere((e) => e.productId == id && e.variantId == null && e.saleMode == null);
     setState(() {
       if (idx >= 0) {
         _items[idx].quantity += 1;
@@ -2436,6 +2516,9 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
               unitPrice: unitPrice,
               cost: Fmt.toDouble(it['local_cost']),
               quantity: qty,
+              variantId: it['variant_id'] != null ? Fmt.toInt(it['variant_id']) : null,
+              variantLabel: (it['variant_label'] ?? it['variant_name'])?.toString(),
+              saleMode: it['sale_mode']?.toString(),
             ),
           );
           if (it['store_product_id'] != null) {
@@ -3225,6 +3308,9 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
             quantity: Fmt.toDouble(it['quantity'], 1),
             discount: Fmt.toDouble(it['discount']),
             note: (it['note'] ?? it['notes'] ?? '').toString(),
+            variantId: it['variant_id'] != null ? Fmt.toInt(it['variant_id']) : null,
+            variantLabel: (it['variant_label'] ?? it['variant_name'])?.toString(),
+            saleMode: it['sale_mode']?.toString(),
           ));
         }
         final delFeeBase = Fmt.toDouble(ord['delivery_fee']);
@@ -3645,6 +3731,9 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
           .map((e) => {
                 'product_id': e.productId,
                 'product_name': e.name,
+                if (e.variantId != null) 'variant_id': e.variantId,
+                if (e.variantLabel != null && e.variantLabel!.isNotEmpty) 'variant_label': e.variantLabel,
+                if (e.saleMode != null && e.saleMode!.isNotEmpty) 'sale_mode': e.saleMode,
                 'quantity': e.quantity,
                 'unit_price': e.unitPrice,
                 'discount': e.discount,
@@ -4129,6 +4218,10 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
       return {
         'product_id': Fmt.toInt(e['productId'] ?? e['product_id']),
         'product_name': (e['name'] ?? e['product_name'] ?? 'صنف').toString(),
+        if (e['variant_id'] != null) 'variant_id': Fmt.toInt(e['variant_id']),
+        if ((e['variant_label'] ?? e['variant_name'] ?? '').toString().isNotEmpty)
+          'variant_label': (e['variant_label'] ?? e['variant_name']).toString(),
+        if ((e['sale_mode'] ?? '').toString().isNotEmpty) 'sale_mode': e['sale_mode'].toString(),
         'quantity': qty,
         'unit_price': unit,
         'discount': disc,
@@ -4641,7 +4734,22 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                                                 child: Column(
                                                   crossAxisAlignment: CrossAxisAlignment.start,
                                                   children: [
-                                                    Text((p['name'] ?? '').toString(), style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13.5)),
+                                                    Row(
+                                                      children: [
+                                                        Flexible(
+                                                          child: Text(
+                                                            (p['name'] ?? '').toString(),
+                                                            style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13.5),
+                                                            maxLines: 1,
+                                                            overflow: TextOverflow.ellipsis,
+                                                          ),
+                                                        ),
+                                                        if (isTruthyFlag(p['is_set']) || isBundleProduct(p)) ...[
+                                                          const SizedBox(width: 6),
+                                                          ProductTypeBadge(product: p, compact: true),
+                                                        ],
+                                                      ],
+                                                    ),
                                                     const SizedBox(height: 3),
                                                     Wrap(
                                                       spacing: 5,
@@ -4836,6 +4944,7 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                                                     crossAxisAlignment: CrossAxisAlignment.start,
                                                     children: [
                                                       Text(it.name, style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 13.5)),
+                                                      VariantChipBadge(variantLabel: it.variantLabel, saleMode: it.saleMode),
                                                       if (it.isInventoried || it.isBarcodeVerified || it.isArchived) ...[
                                                         const SizedBox(height: 3),
                                                         Wrap(

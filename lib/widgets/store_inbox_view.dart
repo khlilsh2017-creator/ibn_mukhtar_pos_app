@@ -6,6 +6,7 @@ import '../core/app_theme.dart';
 import '../core/formatters.dart';
 import '../core/local_store.dart';
 import 'quick_toast.dart';
+import 'product_type_badge.dart';
 
 /// Singleton controller to share live Store Inbox pending count and
 /// deep-link navigation trigger (from notifications -> OrdersScreen Tab 1)
@@ -310,10 +311,22 @@ class StoreOrderActions {
                               final p = matches[i];
                               return ListTile(
                                 dense: true,
-                                title: Text((p['name'] ?? '').toString(),
-                                    style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13.5)),
+                                title: Row(
+                                  children: [
+                                    Flexible(
+                                      child: Text((p['name'] ?? '').toString(),
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13.5)),
+                                    ),
+                                    if (isTruthyFlag(p['is_set']) || isBundleProduct(p)) ...[
+                                      const SizedBox(width: 6),
+                                      ProductTypeBadge(product: p, compact: true),
+                                    ],
+                                  ],
+                                ),
                                 subtitle: Text(
-                                    'كود: ${p['product_code'] ?? '-'} • متاح: ${Fmt.qty(p['stock_quantity'])}'),
+                                    'كود: ${p['product_code'] ?? '-'} • متاح: ${Fmt.qty(effectiveProductStock(p))}'),
                                 trailing: Text(Fmt.money(p['sale_price'] ?? p['price']),
                                     style: const TextStyle(fontWeight: FontWeight.w900, color: AppTheme.primary)),
                                 onTap: () => Navigator.pop(ctx, p),
@@ -500,6 +513,18 @@ class _StoreOrderReviewSheetState extends State<_StoreOrderReviewSheet> {
     if (_unmatchedCount > 0) {
       QuickToast.show(context, 'يرجى ربط أو حذف الأصناف غير المربوطة أولاً ($_unmatchedCount)', isError: true);
       return;
+    }
+    for (final it in _items) {
+      final isVarMode = (it['variant_mode'] ?? '').toString().trim().toLowerCase() == 'variants';
+      final hasAvailVars = it['available_variants'] is List && (it['available_variants'] as List).isNotEmpty;
+      if (isVarMode && hasAvailVars && (it['variant_id'] == null || Fmt.toInt(it['variant_id']) <= 0)) {
+        QuickToast.show(
+          context,
+          'يرجى اختيار الشكل / اللون للصنف "${it['local_product_name'] ?? it['store_name'] ?? ''}" قبل الاعتماد',
+          isError: true,
+        );
+        return;
+      }
     }
     setState(() => _submitting = true);
     try {
@@ -807,34 +832,58 @@ class _StoreOrderReviewSheetState extends State<_StoreOrderReviewSheet> {
                                         ],
                                       ),
                                     ],
-                                    // Variants dropdown for sets
+                                    // Variants dropdown for sets & independent variants
                                     if (matched && availVars.isNotEmpty) ...[
                                       const SizedBox(height: 6),
-                                      DropdownButtonFormField<int?>(
-                                        value: availVars.any((v) => Fmt.toInt(v['id']) == Fmt.toInt(it['variant_id']))
-                                            ? Fmt.toInt(it['variant_id'])
-                                            : null,
-                                        isDense: true,
-                                        decoration: const InputDecoration(
-                                          labelText: 'اختر المقاس / الفئة للطقم',
-                                          contentPadding: EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-                                        ),
-                                        items: availVars
-                                            .map((v) => DropdownMenuItem<int?>(
-                                                  value: Fmt.toInt(v['id']),
-                                                  child: Text(
-                                                    '${v['name'] ?? v['size_name'] ?? v['label'] ?? ''} (متاح: ${Fmt.qty(v['stock_quantity'])})',
-                                                    style: const TextStyle(fontSize: 12),
-                                                  ),
-                                                ))
-                                            .toList(),
-                                        onChanged: (vid) {
-                                          if (vid == null) return;
-                                          final picked = availVars.firstWhere((v) => Fmt.toInt(v['id']) == vid);
-                                          setState(() {
-                                            it['variant_id'] = vid;
-                                            it['variant_label'] = (picked['name'] ?? picked['size_name'] ?? picked['label'] ?? '').toString();
-                                          });
+                                      Builder(
+                                        builder: (_) {
+                                          final isVarMode = (it['variant_mode'] ?? '').toString().trim().toLowerCase() == 'variants';
+                                          final curVid = it['variant_id'] != null ? Fmt.toInt(it['variant_id']) : null;
+                                          final validVid = (curVid != null && availVars.any((v) => Fmt.toInt(v['id']) == curVid))
+                                              ? curVid
+                                              : null;
+                                          final ddValue = isVarMode
+                                              ? validVid
+                                              : (validVid ?? ((it['sale_mode'] ?? '').toString() == 'full_set' ? -1 : null));
+                                          return DropdownButtonFormField<int?>(
+                                            value: ddValue,
+                                            isDense: true,
+                                            decoration: InputDecoration(
+                                              labelText: isVarMode ? '🎨 اختر الشكل / النوع (إلزامي)' : '📦 اختر الطقم أو المقاس',
+                                              contentPadding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                                            ),
+                                            items: [
+                                              if (!isVarMode)
+                                                const DropdownMenuItem<int?>(
+                                                  value: -1,
+                                                  child: Text('📦 طقم كامل', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800)),
+                                                ),
+                                              ...availVars.map((v) => DropdownMenuItem<int?>(
+                                                    value: Fmt.toInt(v['id']),
+                                                    child: Text(
+                                                      '${variantDisplayLabel(v)} (متاح: ${Fmt.qty(v['stock_quantity'])})',
+                                                      style: const TextStyle(fontSize: 12),
+                                                    ),
+                                                  )),
+                                            ],
+                                            onChanged: (vid) {
+                                              if (vid == null) return;
+                                              if (vid == -1 && !isVarMode) {
+                                                setState(() {
+                                                  it['variant_id'] = null;
+                                                  it['variant_label'] = 'طقم كامل';
+                                                  it['sale_mode'] = 'full_set';
+                                                });
+                                                return;
+                                              }
+                                              final picked = availVars.firstWhere((v) => Fmt.toInt(v['id']) == vid);
+                                              setState(() {
+                                                it['variant_id'] = vid;
+                                                it['variant_label'] = variantDisplayLabel(picked);
+                                                it['sale_mode'] = 'size';
+                                              });
+                                            },
+                                          );
                                         },
                                       ),
                                     ],

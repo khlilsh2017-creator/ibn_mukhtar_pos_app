@@ -17,8 +17,8 @@ class LocalDataStore extends ChangeNotifier {
   LocalDataStore._();
   static final LocalDataStore instance = LocalDataStore._();
 
-  static const _kLastSyncTime = 'delta_last_sync_time_v2';
-  static const _kLastSyncEpochMs = 'delta_last_sync_epoch_v2';
+  static const _kLastSyncTime = 'delta_last_sync_time_v3';
+  static const _kLastSyncEpochMs = 'delta_last_sync_epoch_v3';
 
   Directory? _storeDir;
   bool _initialized = false;
@@ -134,6 +134,10 @@ class LocalDataStore extends ChangeNotifier {
     m['sell_price'] = price;
     m['cost'] = cost;
     m['cost_price'] = cost;
+    final rawMode = (m['variant_mode'] ?? '').toString().trim().toLowerCase();
+    m['variant_mode'] = rawMode == 'variants' ? 'variants' : 'set';
+    m['is_set'] = (m['is_set'] == true || _toInt(m['is_set']) == 1) ? 1 : 0;
+    m['is_bundle'] = (m['is_bundle'] == true || _toInt(m['is_bundle']) == 1) ? 1 : 0;
     return m;
   }
 

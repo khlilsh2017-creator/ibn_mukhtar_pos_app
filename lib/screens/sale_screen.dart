@@ -12,6 +12,7 @@ import '../core/formatters.dart';
 import '../core/pdf_invoice_service.dart';
 import '../widgets/quick_toast.dart';
 import '../widgets/notifications_sheet.dart';
+import '../widgets/product_type_badge.dart';
 
 class _CartLine {
   final int productId;
@@ -24,6 +25,7 @@ class _CartLine {
   double discount;
   int? variantId;
   String? variantName;
+  String? saleMode;
 
   _CartLine({
     required this.productId,
@@ -36,6 +38,7 @@ class _CartLine {
     this.discount = 0,
     this.variantId,
     this.variantName,
+    this.saleMode,
   });
 
   double get lineTotal => ((unitPrice - discount) * quantity).clamp(0, double.infinity);
@@ -334,38 +337,33 @@ class _SaleScreenState extends State<SaleScreen> {
     final id = Fmt.toInt(p['id']);
     if (id <= 0) return;
 
-    if (Fmt.toInt(p['is_set']) == 1 || Fmt.toInt(p['has_variants']) == 1) {
+    if (isTruthyFlag(p['is_set']) || isTruthyFlag(p['has_variants'])) {
+      String effectiveMode = isIndependentVariants(p) ? 'variants' : 'set';
       try {
         final vRes = await ApiClient.instance.get('/products/$id/variants');
         final variants = ApiClient.extractList(vRes, ['variants', 'data', 'items']);
+        if (vRes is Map && vRes['variant_mode'] != null) {
+          final rm = vRes['variant_mode'].toString().trim().toLowerCase();
+          if (rm == 'variants' || rm == 'set') effectiveMode = rm;
+        }
+        final defPrice = (vRes is Map && vRes['default_price'] != null)
+            ? Fmt.toDouble(vRes['default_price'])
+            : null;
         if (variants.isNotEmpty && mounted) {
-          final picked = await showModalBottomSheet<Map<String, dynamic>>(
-            context: context,
-            shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(20))),
-            builder: (_) => Padding(
-              padding: const EdgeInsets.all(16),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text('اختر المقاس / النوع: ${p['name']}',
-                      style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800)),
-                  const SizedBox(height: 10),
-                  ...variants.map((v) => ListTile(
-                        title: Text((v['name'] ?? v['size_name'] ?? v['variant_name'] ?? '').toString()),
-                        subtitle: Text('المتاح: ${Fmt.qty(v['stock_quantity'])}'),
-                        trailing: Text(Fmt.money(v['sale_price'] ?? p['sale_price']),
-                            style: const TextStyle(fontWeight: FontWeight.w800, color: AppTheme.primary)),
-                        onTap: () => Navigator.pop(context, v),
-                      )),
-                ],
-              ),
-            ),
+          final picked = await showProductVariantPicker(
+            context,
+            p,
+            variants: variants,
+            variantMode: effectiveMode,
+            defaultPrice: defPrice,
           );
           if (picked == null) return;
-          final vid = Fmt.toInt(picked['id']);
-          final vName = (picked['name'] ?? picked['size_name'] ?? '').toString();
-          final idx = _cart.indexWhere((e) => e.productId == id && e.variantId == vid);
+          final sMode = (picked['sale_mode'] ?? 'size').toString();
+          final int? vid = picked['variant_id'] != null ? Fmt.toInt(picked['variant_id']) : null;
+          final vLabel = (picked['variant_label'] ?? '').toString();
+          final idx = _cart.indexWhere(
+            (e) => e.productId == id && e.variantId == vid && (e.saleMode ?? '') == sMode,
+          );
           setState(() {
             if (idx >= 0) {
               _cart[idx].quantity += 1;
@@ -373,25 +371,39 @@ class _SaleScreenState extends State<SaleScreen> {
               _cart.add(_CartLine(
                 productId: id,
                 variantId: vid,
-                variantName: vName,
-                name: '${p['name']} ($vName)',
+                variantName: vLabel,
+                saleMode: sMode,
+                name: (p['name'] ?? 'منتج #$id').toString(),
                 code: (p['product_code'] ?? p['barcode'] ?? '').toString(),
-                unitPrice: Fmt.toDouble(picked['sale_price'] ?? p['sale_price'] ?? p['price']),
-                costPrice: Fmt.toDouble(picked['cost_price'] ?? p['cost_price']),
-                availableStock: Fmt.toDouble(picked['stock_quantity'] ?? p['stock_quantity']),
+                unitPrice: Fmt.toDouble(picked['unit_price']),
+                costPrice: Fmt.toDouble(picked['cost']),
+                availableStock: Fmt.toDouble(picked['stock']),
               ));
             }
             if (clearSearch) _searchCtrl.clear();
           });
           if (showToast && mounted) {
-            QuickToast.show(context, 'تمت الإضافة للسلة: ${p['name']}');
+            QuickToast.show(context, 'تمت الإضافة للسلة: ${p['name']} ($vLabel)');
           }
           return;
         }
-      } catch (_) {}
+        if (effectiveMode == 'variants') {
+          if (mounted) {
+            QuickToast.show(context, 'لا توجد أشكال متاحة لهذا الصنف — يرجى اختيار شكل محدد', isError: true);
+          }
+          return;
+        }
+      } catch (_) {
+        if (effectiveMode == 'variants') {
+          if (mounted) {
+            QuickToast.show(context, 'تعذر جلب أشكال هذا الصنف — يتطلب اختيار شكل محدد', isError: true);
+          }
+          return;
+        }
+      }
     }
 
-    final idx = _cart.indexWhere((e) => e.productId == id && e.variantId == null);
+    final idx = _cart.indexWhere((e) => e.productId == id && e.variantId == null && e.saleMode == null);
     setState(() {
       if (idx >= 0) {
         _cart[idx].quantity += 1;
@@ -1148,6 +1160,8 @@ class _SaleScreenState extends State<SaleScreen> {
           .map((e) => {
                 'product_id': e.productId,
                 if (e.variantId != null) 'variant_id': e.variantId,
+                if (e.variantName != null && e.variantName!.isNotEmpty) 'variant_label': e.variantName,
+                if (e.saleMode != null && e.saleMode!.isNotEmpty) 'sale_mode': e.saleMode,
                 'quantity': e.quantity,
                 'unit_price': e.unitPrice,
                 'discount': e.discount,
@@ -1191,7 +1205,9 @@ class _SaleScreenState extends State<SaleScreen> {
       final savedItems = _cart
           .map((e) => {
                 'name': e.name,
+                'variant_label': e.variantName ?? '',
                 'variant_name': e.variantName ?? '',
+                if (e.saleMode != null) 'sale_mode': e.saleMode,
                 'quantity': e.quantity,
                 'unit_price': e.unitPrice,
                 'discount': e.discount,
@@ -1921,16 +1937,26 @@ class _SaleScreenState extends State<SaleScreen> {
                       itemBuilder: (_, i) {
                         final p = matches[i];
                         final id = Fmt.toInt(p['id']);
-                        final stock = Fmt.toDouble(p['stock_quantity']);
+                        final stock = effectiveProductStock(p);
                         final inCart = _qtyInCart(id);
                         final stockColor = stock <= 0 ? AppTheme.danger : (stock <= 3 ? AppTheme.warning : AppTheme.success);
                         return ListTile(
                           dense: true,
                           onTap: () => _addProductToCart(p, clearSearch: true, showToast: true),
-                          title: Text((p['name'] ?? '').toString(),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 13.5)),
+                          title: Row(
+                            children: [
+                              Flexible(
+                                child: Text((p['name'] ?? '').toString(),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 13.5)),
+                              ),
+                              if (isTruthyFlag(p['is_set']) || isBundleProduct(p)) ...[
+                                const SizedBox(width: 6),
+                                ProductTypeBadge(product: p, compact: true),
+                              ],
+                            ],
+                          ),
                           subtitle: Row(
                             children: [
                               Text('متاح: ${Fmt.qty(stock)}',
@@ -2085,6 +2111,7 @@ class _SaleScreenState extends State<SaleScreen> {
                                         children: [
                                           Text(item.name,
                                               style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 14.5)),
+                                          VariantChipBadge(variantLabel: item.variantName, saleMode: item.saleMode),
                                           const SizedBox(height: 3),
                                           Text(
                                             'السعر: ${Fmt.money(item.unitPrice)}${item.discount > 0 ? ' (خصم ${Fmt.money(item.discount)})' : ''} • متاح: ${Fmt.qty(item.availableStock)}',
