@@ -1070,7 +1070,7 @@ class ApiClient extends ChangeNotifier {
         if (archived == true || archived == 1 || archived == '1') return false;
         if (active == false || active == 0 || active == '0') return false;
         return true;
-      }).toList(growable: false);
+      }).toList();
     }
 
     final initial = currentProducts();
@@ -1084,6 +1084,36 @@ class ApiClient extends ChangeNotifier {
       final updated = currentProducts();
       if (updated.isNotEmpty) {
         onUpdate(updated, true, false);
+        // If any bundle product lacks computed bundle stock from /sync, refresh from /products in background
+        final needsBundleStock = updated.any((p) {
+          final isB = p['is_bundle'] == true || p['is_bundle'] == 1 || p['is_bundle']?.toString() == '1';
+          if (!isB) return false;
+          final hasCompStock = p['available_bundle_qty'] != null ||
+              p['available_bundles'] != null ||
+              p['bundle_stock'] != null ||
+              p['bundle_available'] != null ||
+              p['available_qty'] != null ||
+              p['available_quantity'] != null ||
+              p['computed_stock'] != null;
+          final rawStock = (p['stock_quantity'] is num) ? (p['stock_quantity'] as num).toDouble() : (double.tryParse('${p['stock_quantity'] ?? 0}') ?? 0.0);
+          return !hasCompStock && rawStock <= 0;
+        });
+        if (needsBundleStock) {
+          unawaited(() async {
+            try {
+              final res = await get(
+                '/products',
+                query: {'page': 1, 'limit': 5000, if (includeArchived) 'include_archived': 1},
+                retries: 1,
+              );
+              final fullList = extractList(res);
+              if (fullList.isNotEmpty) {
+                await store.replaceProducts(fullList);
+                onUpdate(currentProducts(), true, false);
+              }
+            } catch (_) {}
+          }());
+        }
         return updated;
       }
     } catch (_) {

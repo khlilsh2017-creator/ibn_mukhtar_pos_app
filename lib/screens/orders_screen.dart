@@ -24,6 +24,7 @@ class _OrdersScreenState extends State<OrdersScreen> with SingleTickerProviderSt
   late final TabController _tabCtrl;
   int _lastInboxTick = 0;
   final _searchCtrl = TextEditingController();
+  Timer? _searchDebounce;
   bool _loading = true;
   String _statusFilter = '';
   int? _driverFilter;
@@ -63,19 +64,50 @@ class _OrdersScreenState extends State<OrdersScreen> with SingleTickerProviderSt
 
   @override
   void dispose() {
+    _searchDebounce?.cancel();
     StoreInboxController.instance.removeListener(_onStoreInboxSignal);
     _tabCtrl.dispose();
     _searchCtrl.dispose();
     super.dispose();
   }
 
+  static String _normSearch(String s) {
+    const arDigits = '٠١٢٣٤٥٦٧٨٩';
+    const faDigits = '۰۱۲۳۴۵۶۷۸۹';
+    final buf = StringBuffer();
+    for (final ch in s.trim().toLowerCase().replaceAll('#', '').split('')) {
+      final ai = arDigits.indexOf(ch);
+      if (ai >= 0) {
+        buf.write(ai);
+      } else {
+        final fi = faDigits.indexOf(ch);
+        if (fi >= 0) {
+          buf.write(fi);
+        } else if (ch == 'أ' || ch == 'إ' || ch == 'آ') {
+          buf.write('ا');
+        } else if (ch == 'ة') {
+          buf.write('ه');
+        } else if (ch == 'ى') {
+          buf.write('ي');
+        } else {
+          buf.write(ch);
+        }
+      }
+    }
+    return buf.toString();
+  }
+
   List<Map<String, dynamic>> _filterLocalOrders(List<Map<String, dynamic>> src) {
-    final q = _searchCtrl.text.trim().toLowerCase();
+    final q = _normSearch(_searchCtrl.text);
     return src.where((o) {
       if (_statusFilter.isNotEmpty && (o['status'] ?? '').toString() != _statusFilter) return false;
       if (_driverFilter != null && Fmt.toInt(o['driver_id']) != _driverFilter) return false;
       if (q.isNotEmpty) {
-        final hay = '${o['id'] ?? ''} ${o['order_number'] ?? ''} ${o['customer_name'] ?? ''} ${o['customer_phone'] ?? ''} ${o['address'] ?? ''}'.toLowerCase();
+        final hay = _normSearch(
+          '${o['id'] ?? ''} ${o['order_number'] ?? ''} ${o['customer_name'] ?? ''} '
+          '${o['customer_phone'] ?? ''} ${o['phone'] ?? ''} ${o['customer_address'] ?? ''} '
+          '${o['address'] ?? ''} ${o['driver_name'] ?? ''} ${o['notes'] ?? ''}',
+        );
         if (!hay.contains(q)) return false;
       }
       return true;
@@ -113,13 +145,15 @@ class _OrdersScreenState extends State<OrdersScreen> with SingleTickerProviderSt
     final api = ApiClient.instance;
     final isUnfiltered = _statusFilter.isEmpty && _driverFilter == null && _searchCtrl.text.trim().isEmpty;
     try {
+      final rawQ = _searchCtrl.text.trim();
       final res = await Future.wait([
         api.get('/online-orders', query: {
           'page': 1,
-          'limit': 80,
+          'limit': rawQ.isNotEmpty ? 150 : 80,
           if (_statusFilter.isNotEmpty) 'status': _statusFilter,
           if (_driverFilter != null) 'driver_id': _driverFilter,
-          if (_searchCtrl.text.trim().isNotEmpty) 'search': _searchCtrl.text.trim(),
+          if (rawQ.isNotEmpty) 'search': rawQ,
+          if (rawQ.isNotEmpty) 'q': rawQ,
         }),
         if (_drivers.isEmpty) api.get('/drivers').catchError((_) => []) else Future.value(_drivers),
       ]);
@@ -133,7 +167,7 @@ class _OrdersScreenState extends State<OrdersScreen> with SingleTickerProviderSt
       }
       if (!mounted) return;
       setState(() {
-        _orders = freshOrders;
+        _orders = isUnfiltered ? freshOrders : _filterLocalOrders(freshOrders);
         _drivers = freshDrivers;
         _loading = false;
       });
@@ -666,11 +700,46 @@ class _OrdersScreenState extends State<OrdersScreen> with SingleTickerProviderSt
                 Expanded(
                   child: TextField(
                     controller: _searchCtrl,
-                    onSubmitted: (_) => _loadOrders(),
+                    onChanged: (_) {
+                      final cached = LocalDataStore.instance.recentOrders;
+                      if (cached.isNotEmpty) {
+                        setState(() => _orders = _filterLocalOrders(cached));
+                      } else {
+                        setState(() {});
+                      }
+                      _searchDebounce?.cancel();
+                      _searchDebounce = Timer(const Duration(milliseconds: 350), _loadOrders);
+                    },
+                    onSubmitted: (_) {
+                      _searchDebounce?.cancel();
+                      _loadOrders();
+                    },
                     decoration: InputDecoration(
                       hintText: 'بحث باسم العميل أو الهاتف أو رقم الطلب...',
                       prefixIcon: const Icon(Icons.search),
-                      suffixIcon: IconButton(icon: const Icon(Icons.send), onPressed: _loadOrders),
+                      suffixIcon: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (_searchCtrl.text.isNotEmpty)
+                            IconButton(
+                              tooltip: 'مسح البحث',
+                              icon: const Icon(Icons.close, size: 18),
+                              onPressed: () {
+                                _searchCtrl.clear();
+                                _searchDebounce?.cancel();
+                                _loadOrders();
+                              },
+                            ),
+                          IconButton(
+                            tooltip: 'بحث',
+                            icon: const Icon(Icons.send),
+                            onPressed: () {
+                              _searchDebounce?.cancel();
+                              _loadOrders();
+                            },
+                          ),
+                        ],
+                      ),
                     ),
                   ),
                 ),

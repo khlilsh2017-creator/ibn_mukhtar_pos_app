@@ -447,6 +447,7 @@ class PdfInvoiceService {
     for (final it in items) {
       final qty = Fmt.toDouble(it['quantity'] ?? it['qty'], 1);
       final rawUnit = Fmt.toDouble(it['unit_price'] ?? it['price']);
+      final displayOrigPrice = Fmt.toDouble(it['display_original_price']);
       final origPrice = Fmt.toDouble(it['original_price'] ?? it['price_before_discount'] ?? it['list_price'] ?? it['base_price']);
       final explicitUnitDisc = Fmt.toDouble(it['discount'] ?? it['item_discount'] ?? it['unit_discount'] ?? it['discount_per_unit']);
       final explicitLineDisc = Fmt.toDouble(it['discount_amount'] ?? it['total_discount']);
@@ -460,6 +461,9 @@ class PdfInvoiceService {
       } else if (explicitLineDisc > 0 && qty > 0) {
         priceBefore = origPrice > rawUnit ? origPrice : rawUnit;
         itemDiscPerUnit = explicitLineDisc / qty;
+      } else if (displayOrigPrice > rawUnit + 0.001) {
+        priceBefore = displayOrigPrice;
+        itemDiscPerUnit = displayOrigPrice - rawUnit;
       } else if (origPrice > rawUnit && origPrice > 0) {
         priceBefore = origPrice;
         itemDiscPerUnit = origPrice - rawUnit;
@@ -668,7 +672,11 @@ class PdfInvoiceService {
                           align: pw.TextAlign.center,
                           color: discUnit > 0 ? PdfColor.fromHex('#B91C1C') : null,
                         ),
-                      _td(Fmt.money(it['unit_price'], symbol: ''), align: pw.TextAlign.center),
+                      _td(
+                        Fmt.money(it['unit_price'], symbol: ''),
+                        align: pw.TextAlign.center,
+                        color: (hasAnyItemDiscount && discUnit > 0) ? PdfColor.fromHex('#64748B') : null,
+                      ),
                       _td(Fmt.qty(it['qty']), align: pw.TextAlign.center),
                       pw.Container(
                         alignment: pw.Alignment.centerRight,
@@ -724,15 +732,13 @@ class PdfInvoiceService {
                   mainAxisSize: pw.MainAxisSize.min,
                   children: [
                   _sumRow(
-                    totalAllDiscounts > 0 ? 'المجموع قبل الخصم' : 'المجموع',
+                    totalAllDiscounts > 0 ? 'المجموع قبل الخصومات' : 'المجموع',
                     Fmt.money(displayGrossSubtotal, currency: currLabel),
                   ),
                   if (sumItemDiscounts > 0)
-                    _sumRow('إجمالي خصم المنتجات', '- ${Fmt.money(sumItemDiscounts, currency: currLabel)}', valueColor: PdfColor.fromHex('#B91C1C')),
+                    _sumRow('خصم المنتجات', '- ${Fmt.money(sumItemDiscounts, currency: currLabel)}', valueColor: PdfColor.fromHex('#B91C1C')),
                   if (discount > 0)
-                    _sumRow('الخصم الإجمالي على الطلب', '- ${Fmt.money(discount, currency: currLabel)}', valueColor: PdfColor.fromHex('#B91C1C')),
-                  if (sumItemDiscounts > 0 && discount > 0)
-                    _sumRow('إجمالي الخصم الكلي', '- ${Fmt.money(totalAllDiscounts, currency: currLabel)}', valueColor: PdfColor.fromHex('#991B1B'), bold: true),
+                    _sumRow('خصم الإجمالي', '- ${Fmt.money(discount, currency: currLabel)}', valueColor: PdfColor.fromHex('#B91C1C')),
                   if (deliveryFee > 0 || resolvedIsOnline)
                     _sumRow(
                       'رسوم التوصيل',

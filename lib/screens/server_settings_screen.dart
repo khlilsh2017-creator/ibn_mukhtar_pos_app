@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import '../core/api_client.dart';
 import '../core/app_theme.dart';
+import '../core/utils/smart_promo_pricing.dart';
 
 class ServerSettingsScreen extends StatefulWidget {
   const ServerSettingsScreen({super.key});
@@ -20,6 +21,9 @@ class _ServerSettingsScreenState extends State<ServerSettingsScreen> {
   String? _scanProgress;
   List<DiscoveredLanServer> _discovered = [];
   List<String> _localIps = [];
+  bool _promoPosEnabled = false;
+  bool _promoOrderEnabled = false;
+  String _promoLevel = SmartPromoPricing.levelBalanced;
 
   @override
   void initState() {
@@ -29,11 +33,23 @@ class _ServerSettingsScreenState extends State<ServerSettingsScreen> {
     _lanCtrl.text = api.lanUrl;
     _mode = api.connectionMode;
     _loadLocalIps();
+    _loadPromoSettings();
   }
 
   Future<void> _loadLocalIps() async {
     final ips = await ApiClient.instance.getLocalIpv4Addresses();
     if (mounted) setState(() => _localIps = ips);
+  }
+
+  Future<void> _loadPromoSettings() async {
+    final s = await SmartPromoPricing.loadSettings();
+    if (mounted) {
+      setState(() {
+        _promoPosEnabled = s.posEnabled;
+        _promoOrderEnabled = s.orderEnabled;
+        _promoLevel = s.level;
+      });
+    }
   }
 
   @override
@@ -343,6 +359,77 @@ class _ServerSettingsScreenState extends State<ServerSettingsScreen> {
                   ),
                 ),
               ],
+              const SizedBox(height: 14),
+              Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(14),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Row(
+                        children: [
+                          Icon(Icons.local_offer_outlined, color: Color(0xFF15803D), size: 20),
+                          SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              'إظهار السعر قبل الخصم (الخصم الترويجي الذكي)',
+                              style: TextStyle(fontWeight: FontWeight.w800, fontSize: 14),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        'طبقة عرض وطباعة للزبون فقط — لا تغيّر الأسعار الحقيقية أو الأرباح أو الحسابات.',
+                        style: TextStyle(fontSize: 11.5, color: Colors.grey.shade600),
+                      ),
+                      const SizedBox(height: 6),
+                      SwitchListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('تفعيل «عرض التوفير» افتراضياً في شاشة البيع (POS)',
+                            style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13)),
+                        value: _promoPosEnabled,
+                        onChanged: (v) {
+                          setState(() => _promoPosEnabled = v);
+                          SmartPromoPricing.savePosEnabled(v);
+                        },
+                      ),
+                      SwitchListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('تفعيل «عرض التوفير» افتراضياً في شاشة إنشاء الطلب',
+                            style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13)),
+                        value: _promoOrderEnabled,
+                        onChanged: (v) {
+                          setState(() => _promoOrderEnabled = v);
+                          SmartPromoPricing.saveOrderEnabled(v);
+                        },
+                      ),
+                      const SizedBox(height: 6),
+                      const Text('مستوى التوفير:', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 12.5)),
+                      const SizedBox(height: 6),
+                      Wrap(
+                        spacing: 8,
+                        children: [
+                          (SmartPromoPricing.levelLight, 'خفيف (6%–8%)'),
+                          (SmartPromoPricing.levelBalanced, 'متوازن (10%–12%)'),
+                          (SmartPromoPricing.levelStrong, 'قوي (14%–18%)'),
+                        ].map((opt) {
+                          return ChoiceChip(
+                            label: Text(opt.$2, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700)),
+                            selected: _promoLevel == opt.$1,
+                            onSelected: (_) {
+                              setState(() => _promoLevel = opt.$1);
+                              SmartPromoPricing.saveLevel(opt.$1);
+                            },
+                          );
+                        }).toList(),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
               const SizedBox(height: 16),
               Row(
                 children: [

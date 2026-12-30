@@ -14,6 +14,7 @@ class OfflineOrderItem {
   List<Map<String, dynamic>> items;
   String discountText;
   String discountType; // fixed | percentage
+  bool promoDisplayEnabled;
   String deliveryFeeText;
   String deliveryFeePayment; // مع الطلب | عند الاستلام
   String paymentMethod; // عند الاستلام | مدفوع مسبقاً (محفظة) | مدفوع مسبقاً (مختلط)
@@ -45,6 +46,7 @@ class OfflineOrderItem {
     required this.items,
     required this.discountText,
     required this.discountType,
+    this.promoDisplayEnabled = false,
     required this.deliveryFeeText,
     required this.deliveryFeePayment,
     required this.paymentMethod,
@@ -80,6 +82,7 @@ class OfflineOrderItem {
         'items': items,
         'discountText': discountText,
         'discountType': discountType,
+        'promoDisplayEnabled': promoDisplayEnabled,
         'deliveryFeeText': deliveryFeeText,
         'deliveryFeePayment': deliveryFeePayment,
         'paymentMethod': paymentMethod,
@@ -116,6 +119,7 @@ class OfflineOrderItem {
           : <Map<String, dynamic>>[],
       discountText: (m['discountText'] ?? '0').toString(),
       discountType: (m['discountType'] ?? 'fixed').toString(),
+      promoDisplayEnabled: m['promoDisplayEnabled'] == true || m['promoDisplayEnabled'] == 1,
       deliveryFeeText: (m['deliveryFeeText'] ?? '0').toString(),
       deliveryFeePayment: (m['deliveryFeePayment'] ?? 'مع الطلب').toString(),
       paymentMethod: (m['paymentMethod'] ?? 'عند الاستلام').toString(),
@@ -171,12 +175,14 @@ class OfflineOrderItem {
       final uomId = e['uom_id'] ?? e['uomId'];
       final uomName = e['uom_name'] ?? e['uomName'];
       final convFactor = e['conversion_factor'] ?? e['conversionFactor'];
+      final displayOrig = e['display_original_price'] ?? e['displayOriginalPrice'];
       return <String, dynamic>{
         'product_id': Fmt.toInt(e['productId'] ?? e['product_id']),
         'product_name': (e['name'] ?? e['product_name'] ?? 'صنف').toString(),
         'quantity': qty,
         'unit_price': unit,
         'discount': disc,
+        'display_original_price': displayOrig != null && Fmt.toDouble(displayOrig) > unit + 0.001 ? Fmt.toDouble(displayOrig) : null,
         'note': (e['note'] ?? e['notes'] ?? '').toString(),
         'notes': (e['note'] ?? e['notes'] ?? '').toString(),
         'line_total': net,
@@ -214,6 +220,7 @@ class OfflineOrderItem {
       'discount': discountType == 'percentage' ? Fmt.toDouble(discountText) : orderDiscountBase,
       'discount_amount': orderDiscountBase,
       'discount_type': discountType,
+      'promo_display_enabled': promoDisplayEnabled ? 1 : 0,
       'total_amount': totalBase,
       'notes': combinedNotes,
       if (driverId != null) 'driver_id': driverId,
@@ -332,6 +339,7 @@ class OfflineOrderQueue extends ChangeNotifier {
     required List<Map<String, dynamic>> items,
     required String discountText,
     required String discountType,
+    bool promoDisplayEnabled = false,
     required String deliveryFeeText,
     required String deliveryFeePayment,
     required String paymentMethod,
@@ -370,6 +378,7 @@ class OfflineOrderQueue extends ChangeNotifier {
       items: items.map((e) => Map<String, dynamic>.from(e)).toList(),
       discountText: discountText,
       discountType: discountType,
+      promoDisplayEnabled: promoDisplayEnabled,
       deliveryFeeText: deliveryFeeText,
       deliveryFeePayment: deliveryFeePayment,
       paymentMethod: paymentMethod,
@@ -405,6 +414,7 @@ class OfflineOrderQueue extends ChangeNotifier {
     required List<Map<String, dynamic>> items,
     required String discountText,
     required String discountType,
+    bool promoDisplayEnabled = false,
     required String deliveryFeeText,
     required String deliveryFeePayment,
     required String paymentMethod,
@@ -433,6 +443,7 @@ class OfflineOrderQueue extends ChangeNotifier {
     item.items = items.map((e) => Map<String, dynamic>.from(e)).toList();
     item.discountText = discountText;
     item.discountType = discountType;
+    item.promoDisplayEnabled = promoDisplayEnabled;
     item.deliveryFeeText = deliveryFeeText;
     item.deliveryFeePayment = deliveryFeePayment;
     item.paymentMethod = paymentMethod;

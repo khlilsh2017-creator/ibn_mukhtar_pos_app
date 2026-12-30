@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import '../core/app_theme.dart';
 import '../core/formatters.dart';
+import '../core/local_store.dart';
 
 /// Shared truthy helper for backend flags (`1`, `true`, `'1'`, `'true'`).
 bool isTruthyFlag(dynamic v) {
@@ -31,8 +32,44 @@ bool isBundleProduct(Map<String, dynamic> p) {
 /// - Nested Set (`variant_mode == 'set'`): `available_sets` (if provided)
 /// - Independent Variants (`variant_mode == 'variants'`) & Regular: `stock_quantity`
 double effectiveProductStock(Map<String, dynamic> p) {
-  if (isBundleProduct(p) && p['available_bundle_qty'] != null) {
-    return Fmt.toDouble(p['available_bundle_qty']);
+  if (isBundleProduct(p)) {
+    final rawBundle = p['available_bundle_qty'] ??
+        p['available_bundles'] ??
+        p['bundle_stock'] ??
+        p['bundle_available'] ??
+        p['available_qty'] ??
+        p['available_quantity'] ??
+        p['computed_stock'] ??
+        p['effective_stock'] ??
+        p['max_bundles'];
+    if (rawBundle != null) {
+      return Fmt.toDouble(rawBundle);
+    }
+    final rawComps = p['bundle_items'] ?? p['components'];
+    if (rawComps is List && rawComps.isNotEmpty) {
+      double? minPossible;
+      final allProds = LocalDataStore.instance.products;
+      for (final c in rawComps) {
+        if (c is! Map) continue;
+        final reqQty = Fmt.toDouble(c['quantity'] ?? c['qty'] ?? 1, 1);
+        if (reqQty <= 0) continue;
+        double compStock;
+        if (c['stock_quantity'] != null || c['available_stock'] != null) {
+          compStock = Fmt.toDouble(c['stock_quantity'] ?? c['available_stock']);
+        } else {
+          final cid = Fmt.toInt(c['component_product_id'] ?? c['product_id'] ?? c['child_product_id']);
+          final match = allProds.where((mp) => Fmt.toInt(mp['id']) == cid);
+          compStock = match.isNotEmpty ? Fmt.toDouble(match.first['stock_quantity'] ?? match.first['quantity']) : 0.0;
+        }
+        final possible = (compStock / reqQty).floorToDouble();
+        if (minPossible == null || possible < minPossible) {
+          minPossible = possible;
+        }
+      }
+      if (minPossible != null) {
+        return minPossible < 0 ? 0.0 : minPossible;
+      }
+    }
   }
   if (isNestedSet(p) && p['available_sets'] != null) {
     return Fmt.toDouble(p['available_sets']);

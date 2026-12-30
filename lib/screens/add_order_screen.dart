@@ -13,6 +13,7 @@ import '../core/app_theme.dart';
 import '../core/formatters.dart';
 import '../core/offline_order_queue.dart';
 import '../core/pdf_invoice_service.dart';
+import '../core/utils/smart_promo_pricing.dart';
 import '../widgets/notifications_sheet.dart';
 import '../widgets/image_annotator_dialog.dart';
 import '../widgets/quick_toast.dart';
@@ -225,6 +226,9 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
   bool _prefAutoDraft = true;
   bool _prefRememberDriver = true;
   bool _prefShowNotesInInvoice = false;
+  bool _prefSmartPromoDefault = false;
+  String _promoLevel = SmartPromoPricing.levelBalanced;
+  bool _promoDisplayEnabled = false;
   bool _prefCamAutoClose = true;
   String _prefAutoSaveInvoice = 'off'; // 'off' | 'image' | 'pdf'
   int? _lastDriverId;
@@ -281,6 +285,7 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
 
   Future<void> _loadPrefsAndDrafts() async {
     final prefs = await SharedPreferences.getInstance();
+    final promo = await SmartPromoPricing.loadSettings();
     final draftsRaw = prefs.getString(_kDraftsKey);
     List<Map<String, dynamic>> parsedDrafts = [];
     if (draftsRaw != null && draftsRaw.isNotEmpty) {
@@ -301,6 +306,11 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
       _prefAutoDraft = prefs.getBool(_kPrefAutoDraft) ?? true;
       _prefRememberDriver = prefs.getBool(_kPrefRememberDriver) ?? true;
       _prefShowNotesInInvoice = prefs.getBool(PdfInvoiceService.kPrefShowNotesInInvoice) ?? false;
+      _prefSmartPromoDefault = promo.orderEnabled;
+      _promoLevel = promo.level;
+      if (_editingOrderId == null && _editingOfflineLocalId == null) {
+        _promoDisplayEnabled = promo.orderEnabled;
+      }
       _prefCamAutoClose = prefs.getBool(_kPrefCamAutoClose) ?? true;
       _prefAutoSaveInvoice = prefs.getString(_kPrefAutoSaveInvoice) ?? 'off';
       _lastDriverId = prefs.getInt(_kLastDriverId);
@@ -702,7 +712,7 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
         onUpdate: (items, isDone, fromCache) {
           if (!mounted) return;
           setState(() {
-            _products = items;
+            _products = List<Map<String, dynamic>>.from(items);
             if (items.isNotEmpty || isDone) _loading = false;
             if (isDone) _syncingProducts = false;
           });
@@ -780,6 +790,7 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
     final convertedItems = rawItemsBase.map((it) {
       final qty = Fmt.toDouble(it['quantity'], 1.0);
       final rawUnitBase = Fmt.toDouble(it['unit_price'] ?? it['price']);
+      final displayOrigBase = Fmt.toDouble(it['display_original_price']);
       final origBase = Fmt.toDouble(it['original_price'] ?? it['price_before_discount'] ?? it['list_price'] ?? it['base_price']);
       final expUnitDisc = Fmt.toDouble(it['discount'] ?? it['item_discount'] ?? it['unit_discount'] ?? it['discount_per_unit']);
       final expLineDisc = Fmt.toDouble(it['discount_amount'] ?? it['total_discount']);
@@ -793,6 +804,9 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
       } else if (expLineDisc > 0 && qty > 0) {
         unitBeforeBase = origBase > rawUnitBase ? origBase : rawUnitBase;
         discBase = expLineDisc / qty;
+      } else if (displayOrigBase > rawUnitBase + 0.001) {
+        unitBeforeBase = displayOrigBase;
+        discBase = displayOrigBase - rawUnitBase;
       } else if (origBase > rawUnitBase && origBase > 0) {
         unitBeforeBase = origBase;
         discBase = origBase - rawUnitBase;
@@ -2218,39 +2232,64 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                                   ? barcodeCtrl.text.trim()
                                   : DateTime.now().millisecondsSinceEpoch.toString().substring(1);
                               final cost = Fmt.toDouble(costCtrl.text);
-                              final res = await ApiClient.instance.post('/products', {
-                                'name': nm,
-                                'price': pr,
-                                'cost': cost,
-                                'barcode': bc,
-                                if (catId != null) 'category_id': catId,
-                                if (pickedImageDataUri != null) 'image_url': pickedImageDataUri,
-                                if (pickedImageDataUri != null) 'image': pickedImageDataUri,
-                              });
-                              final newId = Fmt.toInt((res is Map ? res['id'] : null) ?? 0);
+                              final opId = 'quick_prod_${DateTime.now().millisecondsSinceEpoch}';
+                              final res = await ApiClient.instance.post(
+                                '/products',
+                                {
+                                  'name': nm,
+                                  'price': pr,
+                                  'cost': cost,
+                                  'barcode': bc,
+                                  if (catId != null) 'category_id': catId,
+                                  if (pickedImageDataUri != null) 'image_url': pickedImageDataUri,
+                                  if (pickedImageDataUri != null) 'image': pickedImageDataUri,
+                                },
+                                operationId: opId,
+                                bypassCircuit: true,
+                              );
+                              dynamic rawId;
+                              if (res is Map) {
+                                rawId = res['id'] ??
+                                    (res['product'] is Map ? res['product']['id'] : null) ??
+                                    (res['data'] is Map ? res['data']['id'] : null);
+                              }
+                              final newId = Fmt.toInt(rawId ?? 0);
                               final newProd = <String, dynamic>{
                                 'id': newId,
                                 'name': nm,
                                 'price': pr,
+                                'sale_price': pr,
                                 'sell_price': pr,
                                 'cost': cost,
+                                'cost_price': cost,
                                 'barcode': bc,
+                                'stock_quantity': 0,
                                 'quantity': 0,
+                                if (catId != null) 'category_id': catId,
                                 if (pickedImageDataUri != null) 'image_url': pickedImageDataUri,
                                 if (pickedImageDataUri != null) 'image': pickedImageDataUri,
                               };
+                              unawaited(LocalDataStore.instance.mergeSyncDelta(
+                                productsDelta: [newProd],
+                                customersDelta: const [],
+                                categoriesDelta: const [],
+                              ));
                               if (!mounted) return;
-                              setState(() => _products.insert(0, newProd));
-                              _addProduct(newProd);
-                              Navigator.pop(ctx);
+                              setState(() => _products = [newProd, ..._products]);
+                              if (ctx.mounted) Navigator.pop(ctx);
+                              if (newId > 0) {
+                                unawaited(_addProduct(newProd));
+                              }
                               ScaffoldMessenger.of(context).showSnackBar(
                                 SnackBar(content: Text('تم إضافة "$nm" وإدراجه في السلة'), backgroundColor: AppTheme.success),
                               );
                             } catch (e) {
-                              setSheetState(() => saving = false);
-                              ScaffoldMessenger.of(context).showSnackBar(
-                                SnackBar(content: Text('فشل الإضافة: $e'), backgroundColor: AppTheme.danger),
-                              );
+                              if (ctx.mounted) setSheetState(() => saving = false);
+                              if (mounted) {
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  SnackBar(content: Text('فشل الإضافة: $e'), backgroundColor: AppTheme.danger),
+                                );
+                              }
                             }
                           },
                   ),
@@ -2810,6 +2849,7 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
 
   Future<void> _openRecentOrdersModal() async {
     final searchCtrl = TextEditingController();
+    Timer? modalSearchDebounce;
     List<Map<String, dynamic>> orders = [];
     List<Map<String, dynamic>> storeOrders = [];
     int modalSection = 0; // 0 = recent online orders, 1 = pending store orders
@@ -2817,19 +2857,49 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
     bool fetchStarted = false;
     String? errorMsg;
 
+    String normModalQ(String s) {
+      const arDigits = '٠١٢٣٤٥٦٧٨٩';
+      const faDigits = '۰۱۲۳۴۵۶۷۸۹';
+      final buf = StringBuffer();
+      for (final ch in s.trim().toLowerCase().replaceAll('#', '').split('')) {
+        final ai = arDigits.indexOf(ch);
+        if (ai >= 0) {
+          buf.write(ai);
+        } else {
+          final fi = faDigits.indexOf(ch);
+          if (fi >= 0) {
+            buf.write(fi);
+          } else if (ch == 'أ' || ch == 'إ' || ch == 'آ') {
+            buf.write('ا');
+          } else if (ch == 'ة') {
+            buf.write('ه');
+          } else if (ch == 'ى') {
+            buf.write('ي');
+          } else {
+            buf.write(ch);
+          }
+        }
+      }
+      return buf.toString();
+    }
+
+    List<Map<String, dynamic>> filterOrdersList(List<Map<String, dynamic>> base, String queryRaw) {
+      final q = normModalQ(queryRaw);
+      if (q.isEmpty) return base.take(40).toList();
+      return base.where((o) {
+        final hay = normModalQ(
+          '${o['id'] ?? ''} ${o['order_number'] ?? ''} ${o['customer_name'] ?? ''} '
+          '${o['customer_phone'] ?? ''} ${o['phone'] ?? ''} ${o['customer_address'] ?? ''} '
+          '${o['address'] ?? ''} ${o['driver_name'] ?? ''} ${o['notes'] ?? ''}',
+        );
+        return hay.contains(q);
+      }).take(40).toList();
+    }
+
     Future<void> fetchOrders(BuildContext sheetCtx, StateSetter setSheetState) async {
       final store = LocalDataStore.instance;
-      final q = searchCtrl.text.trim().toLowerCase();
-      List<Map<String, dynamic>> filterCached() {
-        final base = store.recentOrders;
-        if (q.isEmpty) return base.take(30).toList();
-        return base.where((o) {
-          final hay = '${o['id'] ?? ''} ${o['order_number'] ?? ''} ${o['customer_name'] ?? ''} ${o['customer_phone'] ?? ''}'.toLowerCase();
-          return hay.contains(q);
-        }).take(30).toList();
-      }
-
-      final cached = filterCached();
+      final rawQ = searchCtrl.text.trim();
+      final cached = filterOrdersList(store.recentOrders, rawQ);
       if (cached.isNotEmpty && sheetCtx.mounted) {
         setSheetState(() {
           orders = cached;
@@ -2838,20 +2908,21 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
         });
       } else if (sheetCtx.mounted) {
         setSheetState(() {
+          if (rawQ.isNotEmpty) orders = [];
           loading = true;
           errorMsg = null;
         });
       }
 
       try {
-        final rawQ = searchCtrl.text.trim();
         final res = await ApiClient.instance.get('/online-orders', query: {
           'page': 1,
-          'limit': 30,
+          'limit': rawQ.isNotEmpty ? 150 : 40,
           if (rawQ.isNotEmpty) 'search': rawQ,
+          if (rawQ.isNotEmpty) 'q': rawQ,
         });
         final fresh = ApiClient.extractList(res, ['orders', 'data', 'rows', 'items']);
-        orders = fresh;
+        orders = rawQ.isEmpty ? fresh : filterOrdersList(fresh, rawQ);
         if (rawQ.isEmpty && fresh.isNotEmpty) {
           unawaited(store.saveRecentOrders(fresh));
         }
@@ -2932,17 +3003,43 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                       Expanded(
                         child: TextField(
                           controller: searchCtrl,
-                          onSubmitted: (_) => fetchOrders(ctx, setSheetState),
-                          decoration: const InputDecoration(
+                          onChanged: (val) {
+                            final localHits = filterOrdersList(LocalDataStore.instance.recentOrders, val);
+                            setSheetState(() {
+                              orders = localHits;
+                            });
+                            modalSearchDebounce?.cancel();
+                            modalSearchDebounce = Timer(const Duration(milliseconds: 350), () {
+                              if (ctx.mounted) fetchOrders(ctx, setSheetState);
+                            });
+                          },
+                          onSubmitted: (_) {
+                            modalSearchDebounce?.cancel();
+                            fetchOrders(ctx, setSheetState);
+                          },
+                          decoration: InputDecoration(
                             hintText: 'بحث برقم الطلب أو اسم العميل أو الهاتف...',
-                            prefixIcon: Icon(Icons.search),
+                            prefixIcon: const Icon(Icons.search),
+                            suffixIcon: searchCtrl.text.isNotEmpty
+                                ? IconButton(
+                                    icon: const Icon(Icons.close, size: 18),
+                                    onPressed: () {
+                                      searchCtrl.clear();
+                                      modalSearchDebounce?.cancel();
+                                      fetchOrders(ctx, setSheetState);
+                                    },
+                                  )
+                                : null,
                             isDense: true,
                           ),
                         ),
                       ),
                       const SizedBox(width: 6),
                       ElevatedButton(
-                        onPressed: () => fetchOrders(ctx, setSheetState),
+                        onPressed: () {
+                          modalSearchDebounce?.cancel();
+                          fetchOrders(ctx, setSheetState);
+                        },
                         child: const Text('بحث'),
                       ),
                     ],
@@ -3307,6 +3404,7 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
       setState(() {
         _editingOrderId = orderId;
         _editingOrderStatus = (ord['status'] ?? 'جديد').toString();
+        _promoDisplayEnabled = SmartPromoPricing.isPromoEnabledFromRecord(ord, rawItems);
         _currencyId = ordCurrId;
         _customer = _SelectedCustomer(
           id: ord['customer_id'] != null ? Fmt.toInt(ord['customer_id']) : null,
@@ -3553,6 +3651,68 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                       },
                     ),
                     const Divider(height: 1),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 10, 16, 4),
+                      child: Row(
+                        children: const [
+                          Icon(Icons.local_offer_outlined, size: 18, color: Color(0xFF15803D)),
+                          SizedBox(width: 6),
+                          Expanded(
+                            child: Text(
+                              'إظهار السعر قبل الخصم (الخصم الترويجي الذكي)',
+                              style: TextStyle(fontWeight: FontWeight.w800, fontSize: 13),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    SwitchListTile(
+                      title: const Text('تفعيل «عرض التوفير» افتراضياً في شاشة إنشاء الطلب'),
+                      subtitle: const Text(
+                        'طبقة عرض وطباعة للزبون فقط — لا تغيّر السعر الحقيقي أو التوصيل أو الحسابات',
+                        style: TextStyle(fontSize: 11.5),
+                      ),
+                      value: _prefSmartPromoDefault,
+                      onChanged: (v) async {
+                        await SmartPromoPricing.saveOrderEnabled(v);
+                        setState(() {
+                          _prefSmartPromoDefault = v;
+                          if (_editingOrderId == null && _editingOfflineLocalId == null) {
+                            _promoDisplayEnabled = v;
+                          }
+                        });
+                        setSheetState(() {});
+                      },
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Text('مستوى التوفير الترويجي', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 12)),
+                          const SizedBox(height: 6),
+                          Wrap(
+                            spacing: 8,
+                            children: [
+                              (SmartPromoPricing.levelLight, 'خفيف 6%–8%'),
+                              (SmartPromoPricing.levelBalanced, 'متوازن 10%–12%'),
+                              (SmartPromoPricing.levelStrong, 'قوي 14%–18%'),
+                            ].map((opt) {
+                              return ChoiceChip(
+                                label: Text(opt.$2, style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700)),
+                                selected: _promoLevel == opt.$1,
+                                onSelected: (_) async {
+                                  await SmartPromoPricing.saveLevel(opt.$1);
+                                  setState(() => _promoLevel = opt.$1);
+                                  setSheetState(() {});
+                                },
+                              );
+                            }).toList(),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const Divider(height: 1),
                     SwitchListTile(
                       title: const Text('إغلاق قارئ الباركود تلقائياً بعد الإضافة'),
                       subtitle: Text(
@@ -3699,6 +3859,7 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
       _driverId = _resolvedDefaultDriverId();
       _items.clear();
       _orderImages.clear();
+      _promoDisplayEnabled = _prefSmartPromoDefault;
     });
     if (showToast && mounted) {
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('تم تجهيز طلب جديد')));
@@ -3750,22 +3911,42 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
       final allPhones = [cust.mainPhone, ...cust.extraPhones];
       final combinedNotes = _composeCombinedNotes();
       final itemsPayload = _items
-          .map((e) => {
-                'product_id': e.productId,
-                'product_name': e.name,
-                if (e.variantId != null) 'variant_id': e.variantId,
-                if (e.variantLabel != null && e.variantLabel!.isNotEmpty) 'variant_label': e.variantLabel,
-                if (e.saleMode != null && e.saleMode!.isNotEmpty) 'sale_mode': e.saleMode,
-                'quantity': e.quantity,
-                'unit_price': e.unitPrice,
-                'original_price': e.unitPrice,
-                'discount': e.discount,
-                'item_discount': e.discount,
-                'note': e.note,
-                'notes': e.note,
-                'line_total': e.netTotal,
-              })
+          .map((e) {
+            final dop = SmartPromoPricing.computeDisplayOriginalPrice(
+              unitPrice: e.unitPrice,
+              manualDiscount: e.discount,
+              enabled: _promoDisplayEnabled,
+              level: _promoLevel,
+            );
+            return {
+              'product_id': e.productId,
+              'product_name': e.name,
+              if (e.variantId != null) 'variant_id': e.variantId,
+              if (e.variantLabel != null && e.variantLabel!.isNotEmpty) 'variant_label': e.variantLabel,
+              if (e.saleMode != null && e.saleMode!.isNotEmpty) 'sale_mode': e.saleMode,
+              'quantity': e.quantity,
+              'unit_price': e.unitPrice,
+              'original_price': e.unitPrice,
+              'discount': e.discount,
+              'item_discount': e.discount,
+              'display_original_price': dop,
+              'note': e.note,
+              'notes': e.note,
+              'line_total': e.netTotal,
+            };
+          })
           .toList();
+      final offlineItemsWithPromo = _items.map((e) {
+        final m = e.toJson();
+        final dop = SmartPromoPricing.computeDisplayOriginalPrice(
+          unitPrice: e.unitPrice,
+          manualDiscount: e.discount,
+          enabled: _promoDisplayEnabled,
+          level: _promoLevel,
+        );
+        if (dop != null) m['display_original_price'] = dop;
+        return m;
+      }).toList();
 
       final apiPaymentMethod = isMixedPrepaid ? 'مختلط' : _paymentMethod;
       final walAmt = isWalletPrepaid
@@ -3786,9 +3967,10 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
         await OfflineOrderQueue.instance.updatePending(
           localId,
           customer: cust.toJson(),
-          items: _items.map((e) => e.toJson()).toList(),
+          items: offlineItemsWithPromo,
           discountText: _discountCtrl.text,
           discountType: _orderDiscountType,
+          promoDisplayEnabled: _promoDisplayEnabled,
           deliveryFeeText: _deliveryFeeCtrl.text,
           deliveryFeePayment: _deliveryFeePayment,
           paymentMethod: _paymentMethod,
@@ -3841,6 +4023,7 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
         'discount': _orderDiscountType == 'percentage' ? Fmt.toDouble(_discountCtrl.text) : _orderDiscountBase,
         'discount_amount': _orderDiscountBase,
         'discount_type': _orderDiscountType,
+        'promo_display_enabled': _promoDisplayEnabled ? 1 : 0,
         'total_amount': _grandTotalBase,
         'notes': combinedNotes,
         if (_driverId != null) 'driver_id': _driverId,
@@ -3860,9 +4043,10 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
           final queued = await OfflineOrderQueue.instance.enqueue(
             clientRequestId: clientReqId,
             customer: cust.toJson(),
-            items: _items.map((e) => e.toJson()).toList(),
+            items: offlineItemsWithPromo,
             discountText: _discountCtrl.text,
             discountType: _orderDiscountType,
+            promoDisplayEnabled: _promoDisplayEnabled,
             deliveryFeeText: _deliveryFeeCtrl.text,
             deliveryFeePayment: _deliveryFeePayment,
             paymentMethod: _paymentMethod,
@@ -4295,6 +4479,7 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
       }
       _discountCtrl.text = item.discountText;
       _orderDiscountType = item.discountType;
+      _promoDisplayEnabled = item.promoDisplayEnabled || SmartPromoPricing.isPromoEnabledFromRecord(null, item.items);
       _deliveryFeeCtrl.text = item.deliveryFeeText;
       _deliveryFeePayment = item.deliveryFeePayment;
       _paymentMethod = item.paymentMethod;
@@ -4616,6 +4801,55 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                 ),
               );
             },
+          ),
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 2),
+            child: InkWell(
+              borderRadius: BorderRadius.circular(18),
+              onTap: () {
+                setState(() => _promoDisplayEnabled = !_promoDisplayEnabled);
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(
+                    duration: const Duration(seconds: 2),
+                    content: Text(
+                      _promoDisplayEnabled
+                          ? 'تم تفعيل «عرض التوفير» لهذا الطلب'
+                          : 'تم إيقاف «عرض التوفير» لهذا الطلب',
+                    ),
+                    backgroundColor: _promoDisplayEnabled ? const Color(0xFF16A34A) : Colors.blueGrey,
+                  ),
+                );
+              },
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                decoration: BoxDecoration(
+                  color: _promoDisplayEnabled
+                      ? const Color(0xFF16A34A)
+                      : Colors.white.withOpacity(0.14),
+                  borderRadius: BorderRadius.circular(18),
+                  border: Border.all(
+                    color: _promoDisplayEnabled
+                        ? const Color(0xFF86EFAC)
+                        : Colors.white38,
+                  ),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      _promoDisplayEnabled ? Icons.local_offer : Icons.local_offer_outlined,
+                      size: 13,
+                      color: Colors.white,
+                    ),
+                    const SizedBox(width: 4),
+                    const Text(
+                      'عرض التوفير',
+                      style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w800, color: Colors.white),
+                    ),
+                  ],
+                ),
+              ),
+            ),
           ),
           IconButton(tooltip: 'إعدادات شاشة الطلب', icon: const Icon(Icons.tune), onPressed: _openSettingsSheet),
           IconButton(tooltip: 'تحديث', icon: const Icon(Icons.refresh), onPressed: () => _loadData(forceSettings: true)),
@@ -5007,7 +5241,25 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                                                         Text(
                                                           'خصم: -${Fmt.money(it.totalDiscount / rate, symbol: '')}',
                                                           style: const TextStyle(fontSize: 11, color: AppTheme.danger, fontWeight: FontWeight.w700),
-                                                        ),
+                                                        )
+                                                      else if (_promoDisplayEnabled)
+                                                        Builder(builder: (_) {
+                                                          final dop = SmartPromoPricing.computeDisplayOriginalPrice(
+                                                            unitPrice: it.unitPrice,
+                                                            manualDiscount: it.discount,
+                                                            enabled: _promoDisplayEnabled,
+                                                            level: _promoLevel,
+                                                          );
+                                                          if (dop == null) return const SizedBox.shrink();
+                                                          return Text(
+                                                            'للزبون: ${Fmt.money(dop / rate, symbol: '')} ← توفير ${Fmt.money((dop - it.unitPrice) / rate, symbol: '')}',
+                                                            style: const TextStyle(
+                                                              fontSize: 10.8,
+                                                              color: Color(0xFF15803D),
+                                                              fontWeight: FontWeight.w700,
+                                                            ),
+                                                          );
+                                                        }),
                                                     ],
                                                   ),
                                                 ),

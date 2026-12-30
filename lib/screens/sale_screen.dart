@@ -10,6 +10,7 @@ import '../core/local_store.dart';
 import '../core/app_theme.dart';
 import '../core/formatters.dart';
 import '../core/pdf_invoice_service.dart';
+import '../core/utils/smart_promo_pricing.dart';
 import '../widgets/quick_toast.dart';
 import '../widgets/notifications_sheet.dart';
 import '../widgets/product_type_badge.dart';
@@ -81,6 +82,9 @@ class _SaleScreenState extends State<SaleScreen> {
   bool _prefConfirmRemove = false;
   bool _onlyInStock = false;
   bool _prefShowNotesInInvoice = false;
+  bool _prefSmartPromoDefault = false;
+  String _promoLevel = SmartPromoPricing.levelBalanced;
+  bool _promoDisplayEnabled = false;
 
   // Inline live barcode camera state (renders directly above search bar)
   bool _inlineCamOpen = false;
@@ -134,6 +138,7 @@ class _SaleScreenState extends State<SaleScreen> {
   Future<void> _loadPrefs() async {
     try {
       final prefs = await SharedPreferences.getInstance();
+      final promo = await SmartPromoPricing.loadSettings();
       if (!mounted) return;
       setState(() {
         _prefCamAutoClose = prefs.getBool(_kPrefCamAutoClose) ?? true;
@@ -143,6 +148,9 @@ class _SaleScreenState extends State<SaleScreen> {
         _prefConfirmRemove = prefs.getBool(_kPrefConfirmRemove) ?? false;
         _onlyInStock = prefs.getBool(_kPrefOnlyInStock) ?? false;
         _prefShowNotesInInvoice = prefs.getBool(PdfInvoiceService.kPrefShowNotesInInvoice) ?? false;
+        _prefSmartPromoDefault = promo.posEnabled;
+        _promoLevel = promo.level;
+        _promoDisplayEnabled = promo.posEnabled;
       });
     } catch (_) {}
   }
@@ -324,7 +332,7 @@ class _SaleScreenState extends State<SaleScreen> {
     final normQ = _normAr(q);
     final rawQ = q.toLowerCase();
     return _products.where((p) {
-      if (_onlyInStock && Fmt.toDouble(p['stock_quantity']) <= 0) return false;
+      if (_onlyInStock && effectiveProductStock(p) <= 0) return false;
       final name = _normAr((p['name'] ?? '').toString());
       final code = (p['product_code'] ?? p['sku'] ?? '').toString().toLowerCase();
       final bar = (p['barcode'] ?? '').toString().toLowerCase();
@@ -414,7 +422,7 @@ class _SaleScreenState extends State<SaleScreen> {
           code: (p['product_code'] ?? p['barcode'] ?? '').toString(),
           unitPrice: Fmt.toDouble(p['sale_price'] ?? p['sell_price'] ?? p['price']),
           costPrice: Fmt.toDouble(p['cost_price'] ?? p['purchase_price']),
-          availableStock: Fmt.toDouble(p['stock_quantity']),
+          availableStock: effectiveProductStock(p),
         ));
       }
       if (clearSearch) _searchCtrl.clear();
@@ -1093,6 +1101,60 @@ class _SaleScreenState extends State<SaleScreen> {
                     _saveBoolPref(_kPrefShowDiscount, v);
                   },
                 ),
+                const Divider(height: 16),
+                const Row(
+                  children: [
+                    Icon(Icons.local_offer_outlined, size: 18, color: Color(0xFF15803D)),
+                    SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        'إظهار السعر قبل الخصم (الخصم الترويجي الذكي)',
+                        style: TextStyle(fontWeight: FontWeight.w800, fontSize: 13),
+                      ),
+                    ),
+                  ],
+                ),
+                SwitchListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('تفعيل «عرض التوفير» افتراضياً في شاشة البيع',
+                      style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13)),
+                  subtitle: const Text(
+                    'طبقة عرض وطباعة للزبون فقط — لا تغيّر السعر أو الصافي الحقيقي',
+                    style: TextStyle(fontSize: 11),
+                  ),
+                  value: _prefSmartPromoDefault,
+                  onChanged: (v) {
+                    setState(() {
+                      _prefSmartPromoDefault = v;
+                      _promoDisplayEnabled = v;
+                    });
+                    setSheetState(() {});
+                    SmartPromoPricing.savePosEnabled(v);
+                  },
+                ),
+                const SizedBox(height: 4),
+                const Text('مستوى التوفير الترويجي',
+                    style: TextStyle(fontWeight: FontWeight.w700, fontSize: 12.5)),
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 8,
+                  children: [
+                    (SmartPromoPricing.levelLight, 'خفيف 6%–8%'),
+                    (SmartPromoPricing.levelBalanced, 'متوازن 10%–12%'),
+                    (SmartPromoPricing.levelStrong, 'قوي 14%–18%'),
+                  ].map((opt) {
+                    return ChoiceChip(
+                      label: Text(opt.$2, style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700)),
+                      selected: _promoLevel == opt.$1,
+                      onSelected: (_) {
+                        setState(() => _promoLevel = opt.$1);
+                        setSheetState(() {});
+                        SmartPromoPricing.saveLevel(opt.$1);
+                      },
+                    );
+                  }).toList(),
+                ),
                 SwitchListTile(
                   dense: true,
                   contentPadding: EdgeInsets.zero,
@@ -1155,17 +1217,27 @@ class _SaleScreenState extends State<SaleScreen> {
       'payment_method': _paymentMethod,
       'discount': Fmt.toDouble(_discountCtrl.text),
       'discount_type': _discountType,
+      'promo_display_enabled': _promoDisplayEnabled ? 1 : 0,
       'note': _noteCtrl.text.trim(),
       'items': _cart
-          .map((e) => {
-                'product_id': e.productId,
-                if (e.variantId != null) 'variant_id': e.variantId,
-                if (e.variantName != null && e.variantName!.isNotEmpty) 'variant_label': e.variantName,
-                if (e.saleMode != null && e.saleMode!.isNotEmpty) 'sale_mode': e.saleMode,
-                'quantity': e.quantity,
-                'unit_price': e.unitPrice,
-                'discount': e.discount,
-              })
+          .map((e) {
+            final dop = SmartPromoPricing.computeDisplayOriginalPrice(
+              unitPrice: e.unitPrice,
+              manualDiscount: e.discount,
+              enabled: _promoDisplayEnabled,
+              level: _promoLevel,
+            );
+            return {
+              'product_id': e.productId,
+              if (e.variantId != null) 'variant_id': e.variantId,
+              if (e.variantName != null && e.variantName!.isNotEmpty) 'variant_label': e.variantName,
+              if (e.saleMode != null && e.saleMode!.isNotEmpty) 'sale_mode': e.saleMode,
+              'quantity': e.quantity,
+              'unit_price': e.unitPrice,
+              'discount': e.discount,
+              'display_original_price': dop,
+            };
+          })
           .toList(),
     };
 
@@ -1203,15 +1275,24 @@ class _SaleScreenState extends State<SaleScreen> {
       final invNo = (res is Map ? (res['invoice_number'] ?? res['sale_id'] ?? res['id'] ?? '') : '').toString();
       if (!mounted) return;
       final savedItems = _cart
-          .map((e) => {
-                'name': e.name,
-                'variant_label': e.variantName ?? '',
-                'variant_name': e.variantName ?? '',
-                if (e.saleMode != null) 'sale_mode': e.saleMode,
-                'quantity': e.quantity,
-                'unit_price': e.unitPrice,
-                'discount': e.discount,
-              })
+          .map((e) {
+            final dop = SmartPromoPricing.computeDisplayOriginalPrice(
+              unitPrice: e.unitPrice,
+              manualDiscount: e.discount,
+              enabled: _promoDisplayEnabled,
+              level: _promoLevel,
+            );
+            return {
+              'name': e.name,
+              'variant_label': e.variantName ?? '',
+              'variant_name': e.variantName ?? '',
+              if (e.saleMode != null) 'sale_mode': e.saleMode,
+              'quantity': e.quantity,
+              'unit_price': e.unitPrice,
+              'discount': e.discount,
+              if (dop != null) 'display_original_price': dop,
+            };
+          })
           .toList();
       final savedSub = _subTotal;
       final savedDisc = _invoiceDiscount;
@@ -1230,6 +1311,7 @@ class _SaleScreenState extends State<SaleScreen> {
         _wallet2MixedCtrl.clear();
         _downPaymentCtrl.text = '0';
         _receivedCtrl.clear();
+        _promoDisplayEnabled = _prefSmartPromoDefault;
       });
 
       Future<Uint8List> buildBytes() => PdfInvoiceService.buildInvoicePdf(
@@ -1841,6 +1923,50 @@ class _SaleScreenState extends State<SaleScreen> {
           ],
         ),
         actions: [
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 2),
+            child: InkWell(
+              borderRadius: BorderRadius.circular(18),
+              onTap: () {
+                setState(() => _promoDisplayEnabled = !_promoDisplayEnabled);
+                QuickToast.show(
+                  context,
+                  _promoDisplayEnabled
+                      ? 'تم تفعيل «عرض التوفير» لهذه الفاتورة'
+                      : 'تم إيقاف «عرض التوفير» لهذه الفاتورة',
+                );
+              },
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                decoration: BoxDecoration(
+                  color: _promoDisplayEnabled
+                      ? const Color(0xFF16A34A)
+                      : Colors.white.withOpacity(0.14),
+                  borderRadius: BorderRadius.circular(18),
+                  border: Border.all(
+                    color: _promoDisplayEnabled
+                        ? const Color(0xFF86EFAC)
+                        : Colors.white38,
+                  ),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      _promoDisplayEnabled ? Icons.local_offer : Icons.local_offer_outlined,
+                      size: 14,
+                      color: Colors.white,
+                    ),
+                    const SizedBox(width: 4),
+                    const Text(
+                      'عرض التوفير',
+                      style: TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: Colors.white),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
           IconButton(
             tooltip: 'آخر الفواتير',
             icon: const Icon(Icons.receipt_long_outlined),
@@ -2086,7 +2212,7 @@ class _SaleScreenState extends State<SaleScreen> {
                           ),
                           TextButton.icon(
                             style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
-                            onPressed: () => setState(() => _cart.clear()),
+                            onPressed: () => setState(() { _cart.clear(); _promoDisplayEnabled = _prefSmartPromoDefault; }),
                             icon: const Icon(Icons.delete_outline, color: AppTheme.danger, size: 17),
                             label: const Text('تفريغ السلة', style: TextStyle(color: AppTheme.danger, fontSize: 12.5)),
                           ),
@@ -2117,6 +2243,28 @@ class _SaleScreenState extends State<SaleScreen> {
                                             'السعر: ${Fmt.money(item.unitPrice)}${item.discount > 0 ? ' (خصم ${Fmt.money(item.discount)})' : ''} • متاح: ${Fmt.qty(item.availableStock)}',
                                             style: TextStyle(fontSize: 11.5, color: Colors.grey.shade600),
                                           ),
+                                          if (_promoDisplayEnabled) ...[
+                                            Builder(builder: (_) {
+                                              final dop = SmartPromoPricing.computeDisplayOriginalPrice(
+                                                unitPrice: item.unitPrice,
+                                                manualDiscount: item.discount,
+                                                enabled: _promoDisplayEnabled,
+                                                level: _promoLevel,
+                                              );
+                                              if (dop == null) return const SizedBox.shrink();
+                                              return Padding(
+                                                padding: const EdgeInsets.only(top: 2),
+                                                child: Text(
+                                                  'للزبون: ${Fmt.money(dop, symbol: '')} ← توفير ${Fmt.money(dop - item.unitPrice, symbol: '')}',
+                                                  style: const TextStyle(
+                                                    fontSize: 11,
+                                                    fontWeight: FontWeight.w700,
+                                                    color: Color(0xFF15803D),
+                                                  ),
+                                                ),
+                                              );
+                                            }),
+                                          ],
                                         ],
                                       ),
                                     ),

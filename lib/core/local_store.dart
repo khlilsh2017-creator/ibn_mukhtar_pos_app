@@ -138,6 +138,20 @@ class LocalDataStore extends ChangeNotifier {
     m['variant_mode'] = rawMode == 'variants' ? 'variants' : 'set';
     m['is_set'] = (m['is_set'] == true || _toInt(m['is_set']) == 1) ? 1 : 0;
     m['is_bundle'] = (m['is_bundle'] == true || _toInt(m['is_bundle']) == 1) ? 1 : 0;
+    if (m['is_bundle'] == 1) {
+      final bStock = m['available_bundle_qty'] ??
+          m['available_bundles'] ??
+          m['bundle_stock'] ??
+          m['bundle_available'] ??
+          m['available_qty'] ??
+          m['available_quantity'] ??
+          m['computed_stock'] ??
+          m['effective_stock'] ??
+          m['max_bundles'];
+      if (bStock != null) {
+        m['available_bundle_qty'] = bStock;
+      }
+    }
     return m;
   }
 
@@ -233,15 +247,15 @@ class LocalDataStore extends ChangeNotifier {
     }
 
     if (prodChanged) {
-      _products = _productsById.values.toList(growable: false);
+      _products = _productsById.values.toList();
       unawaited(_writeListFile('products.json', _products));
     }
     if (custChanged) {
-      _customers = _customersById.values.toList(growable: false);
+      _customers = _customersById.values.toList();
       unawaited(_writeListFile('customers.json', _customers));
     }
     if (catChanged) {
-      _categories = _categoriesById.values.toList(growable: false);
+      _categories = _categoriesById.values.toList();
       unawaited(_writeListFile('categories.json', _categories));
     }
 
