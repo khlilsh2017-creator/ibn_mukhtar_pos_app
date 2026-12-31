@@ -55,12 +55,13 @@ class _LoginScreenState extends State<LoginScreen> {
 
     try {
       final api = ApiClient.instance;
-      final lowerUrl = url.toLowerCase();
-      final isLocalUrl = lowerUrl.contains('192.168.') ||
-          lowerUrl.contains('10.') ||
-          lowerUrl.contains('172.') ||
-          lowerUrl.contains('localhost') ||
-          lowerUrl.contains('127.0.0.1');
+      final parsedUri = Uri.tryParse(url.contains('://') ? url : 'http://$url');
+      final host = (parsedUri?.host ?? '').toLowerCase();
+      final isLocalUrl = host == 'localhost' ||
+          host == '127.0.0.1' ||
+          host.startsWith('192.168.') ||
+          host.startsWith('10.') ||
+          RegExp(r'^172\.(1[6-9]|2[0-9]|3[0-1])\.').hasMatch(host);
       await api.saveServerConfig(
         tunnelUrl: isLocalUrl ? api.tunnelUrl : url,
         lanUrl: isLocalUrl ? url : api.lanUrl,
@@ -71,7 +72,7 @@ class _LoginScreenState extends State<LoginScreen> {
       if (!mounted) return;
       Navigator.of(context).pushReplacement(MaterialPageRoute(builder: (_) => const MainShell()));
     } catch (e) {
-      setState(() => _error = e.toString());
+      if (mounted) setState(() => _error = e.toString());
     } finally {
       if (mounted) setState(() => _loading = false);
     }
@@ -117,7 +118,7 @@ class _LoginScreenState extends State<LoginScreen> {
                         ),
                         const SizedBox(height: 4),
                         Text(
-                          'النظام المحاسبي ونقاط البيع الاحترافي v3',
+                          'النظام المحاسبي ونقاط البيع الاحترافي v4.6',
                           style: TextStyle(fontSize: 13, color: Colors.grey.shade600),
                         ),
                         const SizedBox(height: 22),
@@ -136,7 +137,7 @@ class _LoginScreenState extends State<LoginScreen> {
                                 final updated = await Navigator.of(context).push<bool>(
                                   MaterialPageRoute(builder: (_) => const ServerSettingsScreen()),
                                 );
-                                if (updated == true) {
+                                if (updated == true && mounted) {
                                   setState(() => _urlCtrl.text = ApiClient.instance.activeBaseUrl);
                                 }
                               },

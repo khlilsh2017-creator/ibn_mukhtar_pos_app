@@ -668,10 +668,12 @@ class _ExpensesScreenState extends State<ExpensesScreen> {
                                   );
                                   return;
                                 }
-                                setSheetState(() => saving = false);
-                                ScaffoldMessenger.of(context).showSnackBar(
-                                  SnackBar(content: Text('فشل الحفظ: $e'), backgroundColor: AppTheme.danger),
-                                );
+                                if (ctx.mounted) setSheetState(() => saving = false);
+                                if (mounted) {
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    SnackBar(content: Text('فشل الحفظ: $e'), backgroundColor: AppTheme.danger),
+                                  );
+                                }
                               }
                             },
                       icon: Icon(fastOfflineSave ? Icons.offline_pin_outlined : Icons.save_outlined),
@@ -692,7 +694,13 @@ class _ExpensesScreenState extends State<ExpensesScreen> {
           );
         },
       ),
-    );
+    ).whenComplete(() {
+      nameCtrl.dispose();
+      amountCtrl.dispose();
+      cashCtrl.dispose();
+      walletCtrl.dispose();
+      noteCtrl.dispose();
+    });
   }
 
   Future<void> _deleteOfflineExpense(OfflineExpenseItem item) async {

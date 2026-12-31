@@ -1,3 +1,4 @@
+import 'dart:math';
 import 'package:flutter/material.dart';
 import '../core/api_client.dart';
 import '../core/app_theme.dart';
@@ -177,6 +178,8 @@ class _CashWalletsScreenState extends State<CashWalletsScreen> with SingleTicker
     final rateCtrl = TextEditingController();
     final feeCtrl = TextEditingController(text: '0');
     final noteCtrl = TextEditingController();
+    String newOpId() => 'cw_${DateTime.now().millisecondsSinceEpoch}_${Random().nextInt(900000) + 100000}';
+    String operationId = newOpId();
     bool feeDeducted = false;
     bool saving = false;
 
@@ -381,7 +384,7 @@ class _CashWalletsScreenState extends State<CashWalletsScreen> with SingleTicker
                                     'amount': amt,
                                     if (rateCtrl.text.trim().isNotEmpty) 'exchange_rate': Fmt.toDouble(rateCtrl.text),
                                     'fee': 0,
-                                  });
+                                  }, operationId: operationId);
                                 } else {
                                   await ApiClient.instance.post('/wallets/transfer', {
                                     'type': type,
@@ -397,7 +400,7 @@ class _CashWalletsScreenState extends State<CashWalletsScreen> with SingleTicker
                                     'fee': fee,
                                     'fee_deducted_from_amount': feeDeducted,
                                     'note': noteCtrl.text.trim(),
-                                  });
+                                  }, operationId: operationId);
                                 }
                                 if (!mounted) return;
                                 Navigator.pop(ctx);
@@ -406,8 +409,14 @@ class _CashWalletsScreenState extends State<CashWalletsScreen> with SingleTicker
                                 );
                                 _loadData();
                               } catch (e) {
-                                setSheetState(() => saving = false);
-                                ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$e'), backgroundColor: AppTheme.danger));
+                                // إذا كان الخطأ من السيرفر (مثل 400 رصيد غير كافٍ) نولّد معرفاً جديداً حتى لا يعيد السيرفر نفس الرد المخزن عند التصحيح
+                                if (e is ApiException && e.statusCode >= 400 && e.statusCode < 500) {
+                                  operationId = newOpId();
+                                }
+                                if (ctx.mounted) setSheetState(() => saving = false);
+                                if (mounted) {
+                                  ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$e'), backgroundColor: AppTheme.danger));
+                                }
                               }
                             },
                       icon: const Icon(Icons.swap_horiz),
@@ -420,7 +429,12 @@ class _CashWalletsScreenState extends State<CashWalletsScreen> with SingleTicker
           );
         },
       ),
-    );
+    ).whenComplete(() {
+      amountCtrl.dispose();
+      rateCtrl.dispose();
+      feeCtrl.dispose();
+      noteCtrl.dispose();
+    });
   }
 
   @override
@@ -710,6 +724,28 @@ class _CashWalletsScreenState extends State<CashWalletsScreen> with SingleTicker
     return 'withdraw';
   }
 
+  double _txRateToBase(Map<String, dynamic> tx) {
+    final directRate = Fmt.toDouble(tx['rate_to_base'] ?? tx['exchange_rate'], 0);
+    if (directRate > 0) return directRate;
+    final cid = tx['currency_id'] != null ? Fmt.toInt(tx['currency_id']) : null;
+    if (cid != null) {
+      final cur = _currencyById(cid);
+      final r = Fmt.toDouble(cur?['rate_to_base'], 0);
+      if (r > 0) return r;
+    }
+    final rawCode = (tx['currency_code'] ?? tx['currency'] ?? '').toString().trim().toUpperCase();
+    if (rawCode.isNotEmpty && rawCode != 'YER' && rawCode != 'ر.ي' && rawCode != 'ريال') {
+      for (final c in _currencies) {
+        final cCode = (c['code'] ?? '').toString().trim().toUpperCase();
+        if (cCode == rawCode) {
+          final r = Fmt.toDouble(c['rate_to_base'], 0);
+          if (r > 0) return r;
+        }
+      }
+    }
+    return 1.0;
+  }
+
   bool _matchesDatePreset(dynamic rawDate) {
     if (_txDatePreset == 'all') return true;
     final s = (rawDate ?? '').toString().trim();
@@ -874,11 +910,11 @@ class _CashWalletsScreenState extends State<CashWalletsScreen> with SingleTicker
     for (final tx in filtered) {
       final rawType = (tx['type'] ?? '').toString().toLowerCase();
       final isIn = ['deposit', 'open', 'in', 'credit', 'cash_in'].contains(rawType);
-      final amt = Fmt.toDouble(tx['amount']);
+      final amtBase = Fmt.toDouble(tx['amount']) * _txRateToBase(tx);
       if (isIn) {
-        totalIn += amt;
+        totalIn += amtBase;
       } else {
-        totalOut += amt;
+        totalOut += amtBase;
       }
     }
 

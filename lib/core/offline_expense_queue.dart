@@ -167,7 +167,9 @@ class OfflineExpenseQueue extends ChangeNotifier {
             ..addAll(decoded.whereType<Map>().map((e) => OfflineExpenseItem.fromStorageMap(Map<String, dynamic>.from(e))));
         }
       }
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('OfflineExpenseQueue.init error: $e');
+    }
     _initialized = true;
     notifyListeners();
   }
@@ -176,7 +178,9 @@ class OfflineExpenseQueue extends ChangeNotifier {
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString(_storageKey, jsonEncode(_items.map((e) => e.toStorageMap()).toList()));
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('OfflineExpenseQueue._persist error: $e');
+    }
   }
 
   Future<OfflineExpenseItem> enqueue({
@@ -192,6 +196,7 @@ class OfflineExpenseQueue extends ChangeNotifier {
     double walletAmount = 0,
     String note = '',
   }) async {
+    await init();
     final opId = (operationId != null && operationId.trim().isNotEmpty)
         ? operationId.trim()
         : generateOperationId();
