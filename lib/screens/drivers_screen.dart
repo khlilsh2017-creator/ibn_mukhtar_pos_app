@@ -576,7 +576,7 @@ class _DriversScreenState extends State<DriversScreen> {
       appBar: AppBar(
         title: const Text('المناديب وتسوية الحسابات'),
         actions: [
-          ServerRouteChipButton(onServerChanged: _loadData),
+          ServerRouteChipButton(compact: true, onServerChanged: _loadData),
           IconButton(icon: const Icon(Icons.refresh), onPressed: _loadData),
           const NotificationBellButton(),
         ],

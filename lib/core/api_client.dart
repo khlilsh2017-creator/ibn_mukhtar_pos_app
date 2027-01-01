@@ -47,6 +47,11 @@ class ApiClient extends ChangeNotifier {
   static const _keyConnMode = 'pos_connection_mode';
   static const _keySubnetLanMap = 'pos_subnet_lan_map';
   static const _keyToken = 'pos_jwt_token';
+  static const _keyCloudToken = 'pos_cloud_jwt_token';
+  static const _keySavedUser = 'pos_saved_username';
+  static const _keySavedPass = 'pos_saved_password';
+  static const _keyCloudUser = 'pos_cloud_username';
+  static const _keyCloudPass = 'pos_cloud_password';
   static const _keyUserJson = 'pos_user_json';
   static const _keyShopName = 'pos_shop_name';
   static const _keyShopPhone = 'pos_shop_phone';
@@ -270,6 +275,12 @@ class ApiClient extends ChangeNotifier {
   bool _resolvingRoute = false;
   String? _currentSubnet;
   String? _token;
+  String? _cloudToken;
+  String? _savedUsername;
+  String? _savedPassword;
+  String? _cloudUsername;
+  String? _cloudPassword;
+  final Map<String, Future<bool>> _reloginInFlight = {};
   Map<String, dynamic>? _currentUser;
   String shopName = 'لمسات منزلية';
   String shopPhone = '';
@@ -293,9 +304,38 @@ class ApiClient extends ChangeNotifier {
   Map<String, String> get subnetLanMap => Map.unmodifiable(_subnetLanMap);
   bool get useLan => _activeRoute == ActiveRouteState.lan;
   bool get isOffline => _activeRoute == ActiveRouteState.offline;
-  String? get token => _token;
+  bool _isCloudBase(String baseUrl) {
+    final clean = _normalizeBaseUrl(baseUrl);
+    final cloud = _normalizeBaseUrl(_cloudPosUrl);
+    return cloud.isNotEmpty && clean == cloud;
+  }
+
+  String? _tokenForBase(String baseUrl) {
+    if (_isCloudBase(baseUrl)) {
+      if (_cloudToken != null && _cloudToken!.isNotEmpty) return _cloudToken;
+      return _token;
+    }
+    if (_token != null && _token!.isNotEmpty) return _token;
+    return _cloudToken;
+  }
+
+  String? get token => _tokenForBase(activeBaseUrl);
+  String? get localToken => _token;
+  String? get cloudToken => _cloudToken;
+  bool get hasLocalSession => _token != null && _token!.isNotEmpty;
+  bool get hasCloudSession => _cloudToken != null && _cloudToken!.isNotEmpty;
+  bool get hasActiveSession => isCloudPosActive ? hasCloudSession : hasLocalSession;
+  bool get hasSavedCredentials =>
+      (_savedUsername != null && _savedUsername!.isNotEmpty && _savedPassword != null && _savedPassword!.isNotEmpty) ||
+      (_cloudUsername != null && _cloudUsername!.isNotEmpty && _cloudPassword != null && _cloudPassword!.isNotEmpty);
+  String get savedUsername =>
+      (_savedUsername != null && _savedUsername!.isNotEmpty)
+          ? _savedUsername!
+          : (_currentUser?['username']?.toString() ?? '');
+  String get cloudUsername =>
+      (_cloudUsername != null && _cloudUsername!.isNotEmpty) ? _cloudUsername! : savedUsername;
   Map<String, dynamic>? get currentUser => _currentUser;
-  bool get isLoggedIn => _token != null && _token!.isNotEmpty;
+  bool get isLoggedIn => hasLocalSession || hasCloudSession;
 
   String get activeRouteLabel {
     switch (_activeRoute) {
@@ -318,6 +358,19 @@ class ApiClient extends ChangeNotifier {
         return 'نفق';
       case ActiveRouteState.cloudPos:
         return 'POS سحابي';
+      case ActiveRouteState.offline:
+        return 'أوفلاين';
+    }
+  }
+
+  String get activeRouteCompactLabel {
+    switch (_activeRoute) {
+      case ActiveRouteState.lan:
+        return 'محلي';
+      case ActiveRouteState.tunnel:
+        return 'نفق';
+      case ActiveRouteState.cloudPos:
+        return 'سحابي';
       case ActiveRouteState.offline:
         return 'أوفلاين';
     }
@@ -423,6 +476,11 @@ class ApiClient extends ChangeNotifier {
     }
 
     _token = await _secure.read(key: _keyToken);
+    _cloudToken = await _secure.read(key: _keyCloudToken);
+    _savedUsername = await _secure.read(key: _keySavedUser);
+    _savedPassword = await _secure.read(key: _keySavedPass);
+    _cloudUsername = await _secure.read(key: _keyCloudUser);
+    _cloudPassword = await _secure.read(key: _keyCloudPass);
     final userStr = await _secure.read(key: _keyUserJson);
     if (userStr != null && userStr.isNotEmpty) {
       try {
@@ -491,7 +549,7 @@ class ApiClient extends ChangeNotifier {
       // Cloud pos-api worker builds without /healthz still respond on /currencies
       if (isCloudPos && (res.statusCode == 404 || res.statusCode == 405)) {
         final probe = await _http
-            .get(Uri.parse('$clean/currencies'), headers: _headers(withAuth: true))
+            .get(Uri.parse('$clean/currencies'), headers: _headers(withAuth: true, baseUrl: clean))
             .timeout(timeout);
         return (probe.statusCode >= 200 && probe.statusCode < 300) || probe.statusCode == 401;
       }
@@ -823,23 +881,60 @@ class ApiClient extends ChangeNotifier {
     if (_connectionMode == ConnectionMode.auto) {
       await resolveBestConnection(allowSubnetScan: false, silent: true);
     }
+    if (!hasActiveSession && hasSavedCredentials && activeBaseUrl.isNotEmpty) {
+      await _attemptAutoRelogin(activeBaseUrl);
+    }
   }
 
-  Future<void> saveSession(String token, Map<String, dynamic> user) async {
-    _token = token;
+  Future<void> saveSession(String token, Map<String, dynamic> user, {String? forBaseUrl}) async {
+    final targetBase = forBaseUrl ?? activeBaseUrl;
+    if (_isCloudBase(targetBase)) {
+      _cloudToken = token;
+      await _secure.write(key: _keyCloudToken, value: token);
+    } else {
+      _token = token;
+      await _secure.write(key: _keyToken, value: token);
+    }
     _currentUser = user;
-    await _secure.write(key: _keyToken, value: token);
     await _secure.write(key: _keyUserJson, value: jsonEncode(user));
+    notifyListeners();
+  }
+
+  Future<void> saveCredentials(String username, String password, {bool forCloudOnly = false}) async {
+    final u = username.trim();
+    if (u.isEmpty || password.isEmpty) return;
+    if (forCloudOnly) {
+      _cloudUsername = u;
+      _cloudPassword = password;
+      await _secure.write(key: _keyCloudUser, value: u);
+      await _secure.write(key: _keyCloudPass, value: password);
+    } else {
+      _savedUsername = u;
+      _savedPassword = password;
+      await _secure.write(key: _keySavedUser, value: u);
+      await _secure.write(key: _keySavedPass, value: password);
+    }
   }
 
   Future<void> logout() async {
     _token = null;
+    _cloudToken = null;
+    _savedUsername = null;
+    _savedPassword = null;
+    _cloudUsername = null;
+    _cloudPassword = null;
     _currentUser = null;
     _memCache.clear();
     _etagCache.clear();
     _etagBodyCache.clear();
     await _secure.delete(key: _keyToken);
+    await _secure.delete(key: _keyCloudToken);
+    await _secure.delete(key: _keySavedUser);
+    await _secure.delete(key: _keySavedPass);
+    await _secure.delete(key: _keyCloudUser);
+    await _secure.delete(key: _keyCloudPass);
     await _secure.delete(key: _keyUserJson);
+    notifyListeners();
   }
 
   // ---- Local + Memory Instant Cache (with timestamps) ----
@@ -895,15 +990,16 @@ class ApiClient extends ChangeNotifier {
     return null;
   }
 
-  Map<String, String> _headers({bool withAuth = true, String? operationId}) {
+  Map<String, String> _headers({bool withAuth = true, String? operationId, String? baseUrl}) {
     final h = <String, String>{
       'Content-Type': 'application/json; charset=utf-8',
       'Accept': 'application/json',
       'Accept-Encoding': 'gzip',
       'Connection': 'keep-alive',
     };
-    if (withAuth && _token != null && _token!.isNotEmpty) {
-      h['Authorization'] = 'Bearer $_token';
+    final activeTok = _tokenForBase(baseUrl ?? activeBaseUrl);
+    if (withAuth && activeTok != null && activeTok.isNotEmpty) {
+      h['Authorization'] = 'Bearer $activeTok';
     }
     if (operationId != null && operationId.trim().isNotEmpty) {
       h['X-Offline-Operation-Id'] = operationId.trim();
@@ -945,7 +1041,7 @@ class ApiClient extends ChangeNotifier {
       if (isCloudPos && (res.statusCode == 404 || res.statusCode == 405)) {
         final sw2 = Stopwatch()..start();
         final probe = await _http
-            .get(Uri.parse('$base/currencies'), headers: _headers(withAuth: true))
+            .get(Uri.parse('$base/currencies'), headers: _headers(withAuth: true, baseUrl: base))
             .timeout(const Duration(seconds: 15));
         sw2.stop();
         if ((probe.statusCode >= 200 && probe.statusCode < 300) || probe.statusCode == 401) {
@@ -961,15 +1057,129 @@ class ApiClient extends ChangeNotifier {
     }
   }
 
+  Future<Map<String, dynamic>> _directLoginForBase(
+    String baseUrl,
+    String username,
+    String password, {
+    bool saveCreds = true,
+    bool forCloudOnly = false,
+  }) async {
+    final clean = _normalizeBaseUrl(baseUrl);
+    if (clean.isEmpty) throw ApiException(0, 'رابط الخادم فارغ');
+    final res = await _http
+        .post(
+          Uri.parse('$clean/auth/login'),
+          headers: _headers(withAuth: false, baseUrl: clean),
+          body: jsonEncode({'username': username.trim(), 'password': password}),
+        )
+        .timeout(const Duration(seconds: 16));
+    final parsed = _handleResponse(res);
+    final token = (parsed is Map ? (parsed['token'] ?? '') : '').toString();
+    final user = (parsed is Map && parsed['user'] is Map<String, dynamic>)
+        ? (parsed['user'] as Map<String, dynamic>)
+        : <String, dynamic>{'username': username.trim()};
+    if (token.isEmpty) throw ApiException(500, 'لم يتم استلام رمز الدخول من الخادم');
+    await saveSession(token, user, forBaseUrl: clean);
+    if (saveCreds) {
+      await saveCredentials(username, password, forCloudOnly: forCloudOnly);
+    }
+    return user;
+  }
+
+  Future<Map<String, dynamic>> loginToServer(
+    String baseUrl,
+    String username,
+    String password, {
+    bool forCloudOnly = false,
+  }) async {
+    final clean = _normalizeBaseUrl(baseUrl);
+    final user = await _directLoginForBase(
+      clean,
+      username,
+      password,
+      saveCreds: true,
+      forCloudOnly: forCloudOnly,
+    );
+    if (!forCloudOnly && hasCloudPosUrl && !_isCloudBase(clean)) {
+      unawaited(_attemptAutoRelogin(_cloudPosUrl));
+    }
+    return user;
+  }
+
   Future<Map<String, dynamic>> login(String username, String password) async {
-    final res = await post('/auth/login', {'username': username.trim(), 'password': password}, withAuth: false, bypassCircuit: true);
+    final res = await post(
+      '/auth/login',
+      {'username': username.trim(), 'password': password},
+      withAuth: false,
+      bypassCircuit: true,
+    );
     final token = (res['token'] ?? '').toString();
     final user = (res['user'] is Map<String, dynamic>)
         ? (res['user'] as Map<String, dynamic>)
         : <String, dynamic>{'username': username.trim()};
     if (token.isEmpty) throw ApiException(500, 'لم يتم استلام رمز الدخول من الخادم');
-    await saveSession(token, user);
+    final baseUsed = activeBaseUrl;
+    await saveSession(token, user, forBaseUrl: baseUsed);
+    await saveCredentials(username, password, forCloudOnly: false);
+    if (hasCloudPosUrl && !_isCloudBase(baseUsed)) {
+      unawaited(_attemptAutoRelogin(_cloudPosUrl));
+    }
     return user;
+  }
+
+  /// Single-flight silent re-login against [baseUrl] when a server returns 401
+  /// (e.g., switching between Local/Tunnel and Cloud pos-api with different JWT secrets).
+  Future<bool> _attemptAutoRelogin(String baseUrl) async {
+    final clean = _normalizeBaseUrl(baseUrl);
+    if (clean.isEmpty) return false;
+    final existing = _reloginInFlight[clean];
+    if (existing != null) return existing;
+
+    final fut = () async {
+      final isCloud = _isCloudBase(clean);
+      final candidates = <List<String>>[];
+      if (isCloud) {
+        if (_cloudUsername != null && _cloudUsername!.isNotEmpty && _cloudPassword != null && _cloudPassword!.isNotEmpty) {
+          candidates.add([_cloudUsername!, _cloudPassword!]);
+        }
+        if (_savedUsername != null && _savedUsername!.isNotEmpty && _savedPassword != null && _savedPassword!.isNotEmpty) {
+          candidates.add([_savedUsername!, _savedPassword!]);
+        }
+      } else {
+        if (_savedUsername != null && _savedUsername!.isNotEmpty && _savedPassword != null && _savedPassword!.isNotEmpty) {
+          candidates.add([_savedUsername!, _savedPassword!]);
+        }
+        if (_cloudUsername != null && _cloudUsername!.isNotEmpty && _cloudPassword != null && _cloudPassword!.isNotEmpty) {
+          candidates.add([_cloudUsername!, _cloudPassword!]);
+        }
+      }
+      for (final creds in candidates) {
+        try {
+          await _directLoginForBase(clean, creds[0], creds[1], saveCreds: false);
+          return true;
+        } catch (_) {}
+      }
+      return false;
+    }();
+
+    _reloginInFlight[clean] = fut;
+    try {
+      return await fut;
+    } finally {
+      _reloginInFlight.remove(clean);
+    }
+  }
+
+  ApiException _build401Exception(String baseUrl, dynamic decoded) {
+    final baseMsg = _extractError(decoded, 'انتهت الجلسة، يرجى تسجيل الدخول مجدداً');
+    if (_isCloudBase(baseUrl) && !hasSavedCredentials) {
+      return ApiException(
+        401,
+        'جلسة السحابي غير مفعّلة بعد — اضغط زر الخادم بالأعلى لتسجيل الدخول مرة واحدة',
+        decoded,
+      );
+    }
+    return ApiException(401, baseMsg, decoded);
   }
 
   void _markOnlineFromBase(String baseUsed) {
@@ -1016,6 +1226,7 @@ class ApiClient extends ChangeNotifier {
 
     String currentBase = activeBaseUrl;
     final visitedBases = <String>{_normalizeBaseUrl(currentBase)};
+    final retriedAuthBases = <String>{};
     Object? lastErr;
 
     for (int attempt = 0; attempt <= retries; attempt++) {
@@ -1023,7 +1234,7 @@ class ApiClient extends ChangeNotifier {
       try {
         final isLanBase = currentBase == _normalizeBaseUrl(_lanUrl);
         final effectiveTimeout = isLanBase ? const Duration(seconds: 16) : timeout;
-        final reqHeaders = _headers(withAuth: withAuth);
+        final reqHeaders = _headers(withAuth: withAuth, baseUrl: currentBase);
         final etagKey = uri.toString();
         final cachedEtag = _etagCache[etagKey];
         if (cachedEtag != null && cachedEtag.isNotEmpty && _etagBodyCache.containsKey(etagKey)) {
@@ -1034,6 +1245,20 @@ class ApiClient extends ChangeNotifier {
         if (res.statusCode == 304 && _etagBodyCache.containsKey(etagKey)) {
           _resetCircuitBreaker(currentBase);
           return _etagBodyCache[etagKey];
+        }
+
+        if (res.statusCode == 401 && withAuth && !path.contains('/auth/login')) {
+          _resetCircuitBreaker(currentBase);
+          final normBase = _normalizeBaseUrl(currentBase);
+          if (!retriedAuthBases.contains(normBase)) {
+            retriedAuthBases.add(normBase);
+            final refreshed = await _attemptAutoRelogin(currentBase);
+            if (refreshed) {
+              attempt--;
+              continue;
+            }
+          }
+          throw _build401Exception(currentBase, _tryDecode(res.body));
         }
 
         if (_isServerDownStatus(res.statusCode)) {
@@ -1315,17 +1540,29 @@ class ApiClient extends ChangeNotifier {
 
     String currentBase = activeBaseUrl;
     final visitedBases = <String>{_normalizeBaseUrl(currentBase)};
-    for (int attempt = 0; attempt < 3; attempt++) {
+    final retriedAuthBases = <String>{};
+    for (int attempt = 0; attempt < 4; attempt++) {
       final uri = _buildUri(path, null, currentBase);
       final isLanBase = currentBase == _normalizeBaseUrl(_lanUrl);
       try {
         final res = await _http
             .post(
               uri,
-              headers: _headers(withAuth: withAuth, operationId: operationId),
+              headers: _headers(withAuth: withAuth, operationId: operationId, baseUrl: currentBase),
               body: jsonEncode(body),
             )
             .timeout(Duration(seconds: isLanBase ? 12 : 16));
+
+        if (res.statusCode == 401 && withAuth && !path.contains('/auth/login')) {
+          _resetCircuitBreaker(currentBase);
+          final normBase = _normalizeBaseUrl(currentBase);
+          if (!retriedAuthBases.contains(normBase)) {
+            retriedAuthBases.add(normBase);
+            final refreshed = await _attemptAutoRelogin(currentBase);
+            if (refreshed) continue;
+          }
+          throw _build401Exception(currentBase, _tryDecode(res.body));
+        }
 
         if (_isServerDownStatus(res.statusCode)) {
           final nextBase = _nextAutoFallbackBase(currentBase, visitedBases);
@@ -1382,17 +1619,29 @@ class ApiClient extends ChangeNotifier {
 
     String currentBase = activeBaseUrl;
     final visitedBases = <String>{_normalizeBaseUrl(currentBase)};
-    for (int attempt = 0; attempt < 3; attempt++) {
+    final retriedAuthBases = <String>{};
+    for (int attempt = 0; attempt < 4; attempt++) {
       final uri = _buildUri(path, null, currentBase);
       final isLanBase = currentBase == _normalizeBaseUrl(_lanUrl);
       try {
         final res = await _http
             .put(
               uri,
-              headers: _headers(operationId: operationId),
+              headers: _headers(operationId: operationId, baseUrl: currentBase),
               body: jsonEncode(body),
             )
             .timeout(Duration(seconds: isLanBase ? 12 : 16));
+
+        if (res.statusCode == 401) {
+          _resetCircuitBreaker(currentBase);
+          final normBase = _normalizeBaseUrl(currentBase);
+          if (!retriedAuthBases.contains(normBase)) {
+            retriedAuthBases.add(normBase);
+            final refreshed = await _attemptAutoRelogin(currentBase);
+            if (refreshed) continue;
+          }
+          throw _build401Exception(currentBase, _tryDecode(res.body));
+        }
 
         if (_isServerDownStatus(res.statusCode)) {
           final nextBase = _nextAutoFallbackBase(currentBase, visitedBases);
@@ -1440,13 +1689,25 @@ class ApiClient extends ChangeNotifier {
 
     String currentBase = activeBaseUrl;
     final visitedBases = <String>{_normalizeBaseUrl(currentBase)};
-    for (int attempt = 0; attempt < 3; attempt++) {
+    final retriedAuthBases = <String>{};
+    for (int attempt = 0; attempt < 4; attempt++) {
       final uri = _buildUri(path, null, currentBase);
       final isLanBase = currentBase == _normalizeBaseUrl(_lanUrl);
       try {
         final res = await _http
-            .delete(uri, headers: _headers(operationId: operationId))
+            .delete(uri, headers: _headers(operationId: operationId, baseUrl: currentBase))
             .timeout(Duration(seconds: isLanBase ? 12 : 16));
+
+        if (res.statusCode == 401) {
+          _resetCircuitBreaker(currentBase);
+          final normBase = _normalizeBaseUrl(currentBase);
+          if (!retriedAuthBases.contains(normBase)) {
+            retriedAuthBases.add(normBase);
+            final refreshed = await _attemptAutoRelogin(currentBase);
+            if (refreshed) continue;
+          }
+          throw _build401Exception(currentBase, _tryDecode(res.body));
+        }
 
         if (_isServerDownStatus(res.statusCode)) {
           final nextBase = _nextAutoFallbackBase(currentBase, visitedBases);

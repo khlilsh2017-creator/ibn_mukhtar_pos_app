@@ -62,9 +62,13 @@ class _LoginScreenState extends State<LoginScreen> {
           host.startsWith('192.168.') ||
           host.startsWith('10.') ||
           RegExp(r'^172\.(1[6-9]|2[0-9]|3[0-1])\.').hasMatch(host);
+      final isCloudUrl = api.connectionMode == ConnectionMode.cloudPos ||
+          (api.cloudPosUrl.isNotEmpty &&
+              url.replaceAll(RegExp(r'/+$'), '') == api.cloudPosUrl.replaceAll(RegExp(r'/+$'), ''));
       await api.saveServerConfig(
-        tunnelUrl: isLocalUrl ? api.tunnelUrl : url,
+        tunnelUrl: (isLocalUrl || isCloudUrl) ? api.tunnelUrl : url,
         lanUrl: isLocalUrl ? url : api.lanUrl,
+        cloudPosUrl: isCloudUrl ? url : api.cloudPosUrl,
         mode: api.connectionMode,
       );
       await api.login(user, pass);

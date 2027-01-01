@@ -11,6 +11,7 @@ class ServerRouteChipButton extends StatelessWidget {
   final VoidCallback? onOpenOfflineQueue;
   final int pendingOfflineCount;
   final Listenable? extraListenable;
+  final bool compact;
 
   const ServerRouteChipButton({
     super.key,
@@ -18,6 +19,7 @@ class ServerRouteChipButton extends StatelessWidget {
     this.onOpenOfflineQueue,
     this.pendingOfflineCount = 0,
     this.extraListenable,
+    this.compact = true,
   });
 
   static Color routeDotColor(ActiveRouteState route) {
@@ -73,15 +75,16 @@ class ServerRouteChipButton extends StatelessWidget {
         final dotColor = routeDotColor(route);
         final isCloud = route == ActiveRouteState.cloudPos;
         final isAuto = api.connectionMode == ConnectionMode.auto;
+        final needsCloudAuth = isCloud && !api.hasCloudSession;
         final bgColor = isCloud
-            ? AppTheme.purple.withOpacity(0.85)
+            ? AppTheme.purple.withOpacity(0.88)
             : Colors.white.withOpacity(0.16);
-        final borderColor = isCloud
-            ? const Color(0xFFD8B4FE)
-            : Colors.white.withOpacity(0.38);
+        final borderColor = needsCloudAuth
+            ? const Color(0xFFFDE047)
+            : (isCloud ? const Color(0xFFD8B4FE) : Colors.white.withOpacity(0.38));
 
         return Padding(
-          padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 2),
+          padding: EdgeInsets.symmetric(vertical: compact ? 11 : 10, horizontal: 2),
           child: Tooltip(
             message: 'تبديل وإعداد الخادم (${api.activeRouteLabel})',
             child: InkWell(
@@ -94,20 +97,23 @@ class ServerRouteChipButton extends StatelessWidget {
               ),
               onLongPress: onOpenOfflineQueue,
               child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                padding: EdgeInsets.symmetric(
+                  horizontal: compact ? 6 : 8,
+                  vertical: compact ? 3 : 4,
+                ),
                 decoration: BoxDecoration(
                   color: bgColor,
                   borderRadius: BorderRadius.circular(18),
-                  border: Border.all(color: borderColor, width: 1),
+                  border: Border.all(color: borderColor, width: needsCloudAuth ? 1.4 : 1),
                 ),
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     Container(
-                      width: 7,
-                      height: 7,
+                      width: compact ? 6 : 7,
+                      height: compact ? 6 : 7,
                       decoration: BoxDecoration(
-                        color: dotColor,
+                        color: needsCloudAuth ? const Color(0xFFFDE047) : dotColor,
                         shape: BoxShape.circle,
                         boxShadow: [
                           BoxShadow(
@@ -117,25 +123,25 @@ class ServerRouteChipButton extends StatelessWidget {
                         ],
                       ),
                     ),
-                    const SizedBox(width: 4),
-                    Icon(routeIcon(route), size: 13, color: Colors.white),
+                    SizedBox(width: compact ? 3 : 4),
+                    Icon(routeIcon(route), size: compact ? 12 : 13, color: Colors.white),
                     const SizedBox(width: 3),
                     Text(
-                      api.activeRouteShortLabel,
-                      style: const TextStyle(
-                        fontSize: 11,
+                      compact ? api.activeRouteCompactLabel : api.activeRouteShortLabel,
+                      style: TextStyle(
+                        fontSize: compact ? 10.5 : 11,
                         fontWeight: FontWeight.w800,
                         color: Colors.white,
                       ),
                     ),
-                    if (isAuto) ...[
+                    if (isAuto && !compact) ...[
                       const SizedBox(width: 2),
                       const Icon(Icons.auto_awesome, size: 10, color: Color(0xFFFDE68A)),
                     ],
                     if (pendingOfflineCount > 0) ...[
-                      const SizedBox(width: 4),
+                      const SizedBox(width: 3),
                       Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
                         decoration: BoxDecoration(
                           color: AppTheme.danger,
                           borderRadius: BorderRadius.circular(10),
@@ -144,15 +150,15 @@ class ServerRouteChipButton extends StatelessWidget {
                           '$pendingOfflineCount',
                           style: const TextStyle(
                             color: Colors.white,
-                            fontSize: 10,
+                            fontSize: 9.5,
                             fontWeight: FontWeight.w900,
                           ),
                         ),
                       ),
                     ],
-                    const Icon(
+                    Icon(
                       Icons.keyboard_arrow_down_rounded,
-                      size: 14,
+                      size: compact ? 13 : 14,
                       color: Colors.white70,
                     ),
                   ],
@@ -166,7 +172,7 @@ class ServerRouteChipButton extends StatelessWidget {
   }
 }
 
-/// Quick Server Settings & Route Switcher Bottom Sheet.
+/// Quick Server Settings & Route Switcher Bottom Sheet (with Cloud/Server Auto-Auth linking).
 Future<void> showServerSwitcherSheet(
   BuildContext context, {
   VoidCallback? onServerChanged,
@@ -177,11 +183,16 @@ Future<void> showServerSwitcherSheet(
   final cloudCtrl = TextEditingController(text: api.cloudPosUrl);
   final tunnelCtrl = TextEditingController(text: api.tunnelUrl);
   final lanCtrl = TextEditingController(text: api.lanUrl);
+  final authUserCtrl = TextEditingController(text: api.cloudUsername);
+  final authPassCtrl = TextEditingController();
 
   ConnectionMode selectedMode = api.connectionMode;
   bool cloudFallbackEnabled = api.cloudPosEnabled;
   bool testing = false;
   bool saving = false;
+  bool authenticating = false;
+  bool obscurePass = true;
+  bool showAuthForm = !api.hasCloudSession && !api.hasSavedCredentials;
   String? statusMsg;
   bool statusOk = false;
 
@@ -209,6 +220,9 @@ Future<void> showServerSwitcherSheet(
               onTap: () => setSheetState(() {
                 selectedMode = mode;
                 statusMsg = null;
+                if (mode == ConnectionMode.cloudPos && !api.hasCloudSession && !api.hasSavedCredentials) {
+                  showAuthForm = true;
+                }
               }),
               child: AnimatedContainer(
                 duration: const Duration(milliseconds: 160),
@@ -253,6 +267,64 @@ Future<void> showServerSwitcherSheet(
               ),
             ),
           );
+        }
+
+        Future<void> runQuickAuth() async {
+          final u = authUserCtrl.text.trim();
+          final p = authPassCtrl.text;
+          final targetCloud = cloudCtrl.text.trim();
+          if (u.isEmpty || p.isEmpty) {
+            setSheetState(() {
+              statusOk = false;
+              statusMsg = 'أدخل اسم المستخدم وكلمة المرور لربط جلسة السحابي';
+            });
+            return;
+          }
+          if (targetCloud.isEmpty) {
+            setSheetState(() {
+              statusOk = false;
+              statusMsg = 'أدخل رابط السحابي (pos-api) أولاً';
+            });
+            return;
+          }
+          setSheetState(() {
+            authenticating = true;
+            statusMsg = null;
+          });
+          try {
+            await api.saveServerConfig(
+              tunnelUrl: tunnelCtrl.text.trim(),
+              lanUrl: lanCtrl.text.trim(),
+              cloudPosUrl: targetCloud,
+              cloudPosEnabled: cloudFallbackEnabled,
+              mode: selectedMode,
+            );
+            await api.loginToServer(
+              targetCloud,
+              u,
+              p,
+              forCloudOnly: api.hasSavedCredentials,
+            );
+            if (!api.hasSavedCredentials) {
+              await api.saveCredentials(u, p, forCloudOnly: false);
+            }
+            if (!ctx.mounted) return;
+            setSheetState(() {
+              statusOk = true;
+              showAuthForm = false;
+              authPassCtrl.clear();
+              statusMsg = 'تم تفعيل جلسة السحابي وحفظ الدخول التلقائي بنجاح ✓';
+            });
+            onServerChanged?.call();
+          } catch (e) {
+            if (!ctx.mounted) return;
+            setSheetState(() {
+              statusOk = false;
+              statusMsg = 'فشل ربط جلسة السحابي: $e';
+            });
+          } finally {
+            if (ctx.mounted) setSheetState(() => authenticating = false);
+          }
         }
 
         Future<void> runTest() async {
@@ -331,6 +403,33 @@ Future<void> showServerSwitcherSheet(
               cloudPosEnabled: cloudFallbackEnabled,
               mode: selectedMode,
             );
+            // If user typed quick auth credentials right before pressing Save & Switch
+            if (authUserCtrl.text.trim().isNotEmpty &&
+                authPassCtrl.text.isNotEmpty &&
+                cloudCtrl.text.trim().isNotEmpty) {
+              try {
+                await api.loginToServer(
+                  cloudCtrl.text.trim(),
+                  authUserCtrl.text.trim(),
+                  authPassCtrl.text,
+                  forCloudOnly: api.hasSavedCredentials,
+                );
+                if (!api.hasSavedCredentials) {
+                  await api.saveCredentials(
+                    authUserCtrl.text.trim(),
+                    authPassCtrl.text,
+                    forCloudOnly: false,
+                  );
+                }
+              } catch (e) {
+                if (!ctx.mounted) return;
+                setSheetState(() {
+                  statusOk = false;
+                  statusMsg = 'تم حفظ الخادم لكن فشل تسجيل الدخول للسحابي: $e';
+                });
+                return;
+              }
+            }
             if (!ctx.mounted) return;
             Navigator.pop(ctx);
             if (context.mounted) {
@@ -408,6 +507,115 @@ Future<void> showServerSwitcherSheet(
                           ],
                         ),
                       ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 10),
+                // Session status & one-time auto-login card for Cloud pos-api
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+                  decoration: BoxDecoration(
+                    color: (api.hasCloudSession ? AppTheme.success : AppTheme.warning).withOpacity(0.09),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(
+                      color: (api.hasCloudSession ? AppTheme.success : AppTheme.warning).withOpacity(0.45),
+                    ),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Icon(
+                            api.hasCloudSession ? Icons.verified_user_rounded : Icons.lock_open_rounded,
+                            size: 18,
+                            color: api.hasCloudSession ? AppTheme.success : AppTheme.warning,
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              api.hasCloudSession
+                                  ? 'جلسة السحابي مفعّلة (تبديل تلقائي بدون إعادة دخول)'
+                                  : (api.hasSavedCredentials
+                                      ? 'الدخول التلقائي جاهز (سيتم تفعيل السحابي تلقائياً)'
+                                      : 'ربط جلسة السحابي مرة واحدة لمنع خطأ «غير مصرح»'),
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w800,
+                                color: api.hasCloudSession ? AppTheme.success : AppTheme.warning,
+                              ),
+                            ),
+                          ),
+                          TextButton(
+                            style: TextButton.styleFrom(
+                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                              minimumSize: Size.zero,
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            ),
+                            onPressed: () => setSheetState(() => showAuthForm = !showAuthForm),
+                            child: Text(
+                              showAuthForm ? 'إخفاء' : (api.hasCloudSession ? 'تحديث' : 'تفعيل الآن'),
+                              style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w800),
+                            ),
+                          ),
+                        ],
+                      ),
+                      if (showAuthForm) ...[
+                        const SizedBox(height: 8),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: TextField(
+                                controller: authUserCtrl,
+                                decoration: const InputDecoration(
+                                  labelText: 'اسم المستخدم',
+                                  isDense: true,
+                                  prefixIcon: Icon(Icons.person_outline, size: 18),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: TextField(
+                                controller: authPassCtrl,
+                                obscureText: obscurePass,
+                                decoration: InputDecoration(
+                                  labelText: 'كلمة المرور',
+                                  isDense: true,
+                                  prefixIcon: const Icon(Icons.lock_outline, size: 18),
+                                  suffixIcon: IconButton(
+                                    icon: Icon(obscurePass ? Icons.visibility_off : Icons.visibility, size: 17),
+                                    onPressed: () => setSheetState(() => obscurePass = !obscurePass),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 8),
+                        SizedBox(
+                          width: double.infinity,
+                          child: ElevatedButton.icon(
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: AppTheme.purple,
+                              foregroundColor: Colors.white,
+                              padding: const EdgeInsets.symmetric(vertical: 9),
+                            ),
+                            onPressed: authenticating ? null : runQuickAuth,
+                            icon: authenticating
+                                ? const SizedBox(
+                                    width: 15,
+                                    height: 15,
+                                    child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                                  )
+                                : const Icon(Icons.key_rounded, size: 17),
+                            label: Text(
+                              authenticating ? 'جاري التفعيل...' : 'تسجيل دخول وربط السحابي تلقائياً',
+                              style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w800),
+                            ),
+                          ),
+                        ),
+                      ],
                     ],
                   ),
                 ),
@@ -620,4 +828,6 @@ Future<void> showServerSwitcherSheet(
   cloudCtrl.dispose();
   tunnelCtrl.dispose();
   lanCtrl.dispose();
+  authUserCtrl.dispose();
+  authPassCtrl.dispose();
 }

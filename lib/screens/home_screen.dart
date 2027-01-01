@@ -4,6 +4,7 @@ import '../core/app_theme.dart';
 import '../core/formatters.dart';
 import '../core/notification_service.dart';
 import '../widgets/notifications_sheet.dart';
+import '../widgets/server_route_switcher.dart';
 import 'drivers_screen.dart';
 import 'reservations_screen.dart';
 import 'products_screen.dart';
@@ -224,34 +225,29 @@ class _HomeScreenState extends State<HomeScreen> {
                         if (widget.onOpenDrawer != null)
                           IconButton(
                             tooltip: 'القائمة الجانبية',
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.all(6),
+                            constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
                             icon: const Icon(Icons.menu, color: Colors.white),
                             onPressed: widget.onOpenDrawer,
                           ),
-                        ClipRRect(
-                          borderRadius: BorderRadius.circular(12),
-                          child: Image.asset(
-                            'assets/icon.png',
-                            width: 40,
-                            height: 40,
-                            errorBuilder: (_, __, ___) => const CircleAvatar(
-                              backgroundColor: Colors.white24,
-                              child: Icon(Icons.storefront, color: Colors.white),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 10),
+                        const SizedBox(width: 4),
                         Expanded(
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               Text(
                                 'أهلاً، $displayName',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
                                 style: const TextStyle(color: Colors.white, fontSize: 17, fontWeight: FontWeight.w800),
                               ),
                               ListenableBuilder(
                                 listenable: ApiClient.instance,
                                 builder: (_, __) => Text(
-                                  '${ApiClient.instance.shopName} - ${ApiClient.instance.activeRouteLabel}',
+                                  ApiClient.instance.shopName,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
                                   style: const TextStyle(color: Colors.white70, fontSize: 12),
                                 ),
                               ),
@@ -266,11 +262,17 @@ class _HomeScreenState extends State<HomeScreen> {
                               const NotificationBellButton(),
                               IconButton(
                                 tooltip: 'الوضع الليلي/الفاتح',
+                                visualDensity: VisualDensity.compact,
+                                padding: const EdgeInsets.all(6),
+                                constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
                                 icon: Icon(ThemeController.instance.isDark ? Icons.light_mode : Icons.dark_mode),
                                 onPressed: () => ThemeController.instance.toggle(),
                               ),
                               IconButton(
                                 tooltip: 'إعدادات الاتصال',
+                                visualDensity: VisualDensity.compact,
+                                padding: const EdgeInsets.all(6),
+                                constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
                                 icon: const Icon(Icons.settings_ethernet),
                                 onPressed: () async {
                                   final changed = await Navigator.of(context).push<bool>(
@@ -281,6 +283,9 @@ class _HomeScreenState extends State<HomeScreen> {
                               ),
                               IconButton(
                                 tooltip: 'تسجيل الخروج',
+                                visualDensity: VisualDensity.compact,
+                                padding: const EdgeInsets.all(6),
+                                constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
                                 icon: const Icon(Icons.logout),
                                 onPressed: widget.onLogout,
                               ),
@@ -289,12 +294,35 @@ class _HomeScreenState extends State<HomeScreen> {
                         ),
                       ],
                     ),
-                    const SizedBox(height: 14),
-                    Row(
+                    const SizedBox(height: 12),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 6,
+                      crossAxisAlignment: WrapCrossAlignment.center,
                       children: [
                         _pillBadge(Icons.schedule, _shiftLabel),
-                        const SizedBox(width: 8),
-                        _pillBadge(Icons.sync, _syncLabel),
+                        ListenableBuilder(
+                          listenable: ApiClient.instance,
+                          builder: (_, __) {
+                            final api = ApiClient.instance;
+                            final isCloud = api.activeRoute == ActiveRouteState.cloudPos;
+                            final needsAuth = isCloud && !api.hasCloudSession;
+                            return Tooltip(
+                              message: _syncLabel,
+                              child: _pillBadge(
+                                ServerRouteChipButton.routeIcon(api.activeRoute),
+                                api.activeRouteLabel,
+                                showArrow: true,
+                                highlightBorder: needsAuth,
+                                bgColor: isCloud ? AppTheme.purple.withOpacity(0.72) : null,
+                                onTap: () => showServerSwitcherSheet(
+                                  context,
+                                  onServerChanged: _loadDashboard,
+                                ),
+                              ),
+                            );
+                          },
+                        ),
                       ],
                     ),
                     const SizedBox(height: 14),
@@ -550,20 +578,43 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  Widget _pillBadge(IconData icon, String label) {
-    return Container(
+  Widget _pillBadge(
+    IconData icon,
+    String label, {
+    VoidCallback? onTap,
+    bool showArrow = false,
+    bool highlightBorder = false,
+    Color? bgColor,
+  }) {
+    final child = Container(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
       decoration: BoxDecoration(
-        color: Colors.white.withOpacity(0.18),
+        color: bgColor ?? Colors.white.withOpacity(0.18),
         borderRadius: BorderRadius.circular(999),
+        border: highlightBorder
+            ? Border.all(color: const Color(0xFFFDE047), width: 1.2)
+            : (onTap != null ? Border.all(color: Colors.white.withOpacity(0.32)) : null),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
           Icon(icon, color: Colors.white, size: 14),
           const SizedBox(width: 5),
-          Text(label, style: const TextStyle(color: Colors.white, fontSize: 11.5, fontWeight: FontWeight.w600)),
+          Text(label, style: const TextStyle(color: Colors.white, fontSize: 11.5, fontWeight: FontWeight.w700)),
+          if (showArrow) ...[
+            const SizedBox(width: 2),
+            const Icon(Icons.keyboard_arrow_down_rounded, color: Colors.white70, size: 15),
+          ],
         ],
+      ),
+    );
+    if (onTap == null) return child;
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(999),
+        onTap: onTap,
+        child: child,
       ),
     );
   }

@@ -20,6 +20,7 @@ import '../widgets/quick_toast.dart';
 import '../widgets/store_inbox_view.dart';
 import '../widgets/product_type_badge.dart';
 import '../widgets/server_route_switcher.dart';
+import '../widgets/order_details_sheet.dart';
 import 'server_settings_screen.dart';
 
 class _OrderLine {
@@ -2922,9 +2923,10 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
     }
 
     Future<void> fetchOrders(BuildContext sheetCtx, StateSetter setSheetState) async {
+      final api = ApiClient.instance;
       final store = LocalDataStore.instance;
       final rawQ = searchCtrl.text.trim();
-      final cached = filterOrdersList(store.recentOrders, rawQ);
+      final cached = !api.isCloudPosActive ? filterOrdersList(store.recentOrders, rawQ) : <Map<String, dynamic>>[];
       if (cached.isNotEmpty && sheetCtx.mounted) {
         setSheetState(() {
           orders = cached;
@@ -2933,22 +2935,26 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
         });
       } else if (sheetCtx.mounted) {
         setSheetState(() {
-          if (rawQ.isNotEmpty) orders = [];
+          if (rawQ.isNotEmpty || api.isCloudPosActive) orders = [];
           loading = true;
           errorMsg = null;
         });
       }
 
       try {
-        final res = await ApiClient.instance.get('/online-orders', query: {
-          'page': 1,
-          'limit': rawQ.isNotEmpty ? 150 : 40,
-          if (rawQ.isNotEmpty) 'search': rawQ,
-          if (rawQ.isNotEmpty) 'q': rawQ,
-        });
+        final res = await api.get(
+          '/online-orders',
+          query: {
+            'page': 1,
+            'limit': rawQ.isNotEmpty ? 150 : 40,
+            if (rawQ.isNotEmpty) 'search': rawQ,
+            if (rawQ.isNotEmpty) 'q': rawQ,
+          },
+          bypassCircuit: true,
+        );
         final fresh = ApiClient.extractList(res, ['orders', 'data', 'rows', 'items']);
         orders = rawQ.isEmpty ? fresh : filterOrdersList(fresh, rawQ);
-        if (rawQ.isEmpty && fresh.isNotEmpty) {
+        if (!api.isCloudPosActive && rawQ.isEmpty && fresh.isNotEmpty) {
           unawaited(store.saveRecentOrders(fresh));
         }
         errorMsg = null;
@@ -2989,8 +2995,22 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                     children: [
                       const Icon(Icons.receipt_long, color: AppTheme.primary),
                       const SizedBox(width: 8),
-                      const Text('آخر فواتير وطلبات الإنترنت', style: TextStyle(fontWeight: FontWeight.w900, fontSize: 16)),
-                      const Spacer(),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Text('آخر فواتير وطلبات الإنترنت', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontWeight: FontWeight.w900, fontSize: 15)),
+                            Text(
+                              'الخادم النشط: ${ApiClient.instance.activeRouteLabel}',
+                              style: TextStyle(
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.w700,
+                                color: ServerRouteChipButton.routeSolidColor(ApiClient.instance.activeRoute),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
                       IconButton(icon: const Icon(Icons.refresh), onPressed: () => fetchOrders(ctx, setSheetState)),
                       IconButton(icon: const Icon(Icons.close), onPressed: () => Navigator.pop(ctx)),
                     ],
@@ -3191,94 +3211,196 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                                 itemCount: orders.length,
                                 separatorBuilder: (_, __) => const SizedBox(height: 6),
                                 itemBuilder: (_, i) {
+                                  final dupMap = OrderUiHelpers.findDuplicateOrderIds(orders);
                                   final o = orders[i];
                                   final oid = Fmt.toInt(o['id']);
-                                  final status = (o['status'] ?? 'جديد').toString();
-                                  final blockedEdit = ['تم التسليم', 'تم التوصيل', 'فشل التسليم', 'فشل التوصيل', 'ملغي', 'delivered', 'cancelled', 'canceled', 'failed', 'completed'].contains(status.toLowerCase()) || ['تم التسليم', 'تم التوصيل', 'فشل التسليم', 'فشل التوصيل', 'ملغي'].contains(status);
+                                  final status = (o['status'] ?? 'جديد').toString().trim();
+                                  final isDelivered = OrderUiHelpers.isDeliveredStatus(status);
+                                  final stCol = OrderUiHelpers.statusColor(status);
+                                  final dupIds = dupMap[oid] ?? const <int>[];
+                                  final isDup = dupIds.isNotEmpty;
+                                  final pay = OrderUiHelpers.resolvePaymentDetails(o, _wallets);
+                                  final blockedEdit = OrderUiHelpers.isFinalizedStatus(status);
+                                  final isDark = Theme.of(ctx).brightness == Brightness.dark;
+
+                                  void openDetails() {
+                                    showProfessionalOrderDetailsSheet(
+                                      context,
+                                      order: o,
+                                      wallets: _wallets,
+                                      drivers: _drivers,
+                                      duplicateOfIds: dupIds,
+                                      showOperationalControls: false,
+                                      onEditOrder: blockedEdit
+                                          ? null
+                                          : () {
+                                              if (ctx.mounted) Navigator.pop(ctx);
+                                              _loadOrderForEdit(oid);
+                                            },
+                                    );
+                                  }
+
                                   return Card(
-                                    child: Padding(
-                                      padding: const EdgeInsets.all(10),
-                                      child: Column(
-                                        crossAxisAlignment: CrossAxisAlignment.start,
-                                        children: [
-                                          Row(
-                                            children: [
-                                              Text('#$oid', style: const TextStyle(fontWeight: FontWeight.w900, color: AppTheme.primary)),
-                                              const SizedBox(width: 8),
-                                              Expanded(
-                                                child: Text(
-                                                  (o['customer_name'] ?? 'عميل').toString(),
-                                                  style: const TextStyle(fontWeight: FontWeight.w800),
-                                                  overflow: TextOverflow.ellipsis,
-                                                ),
-                                              ),
-                                              Container(
-                                                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                                                decoration: BoxDecoration(
-                                                  color: AppTheme.primary.withOpacity(0.1),
-                                                  borderRadius: BorderRadius.circular(12),
-                                                ),
-                                                child: Text(status, style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: AppTheme.primary)),
-                                              ),
-                                            ],
-                                          ),
-                                          const SizedBox(height: 4),
-                                          Row(
-                                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                                            children: [
-                                              Text('${o['customer_phone'] ?? ''} | ${Fmt.dateShort(o['order_date'] ?? o['created_at'])}',
-                                                  style: const TextStyle(fontSize: 11.5, color: Colors.grey)),
-                                              Text(Fmt.money(o['total_amount']),
-                                                  style: const TextStyle(fontWeight: FontWeight.w900, color: AppTheme.success)),
-                                            ],
-                                          ),
-                                          const SizedBox(height: 8),
-                                          Wrap(
-                                            spacing: 6,
-                                            runSpacing: 6,
-                                            children: [
-                                              OutlinedButton.icon(
-                                                style: OutlinedButton.styleFrom(
-                                                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                                                  foregroundColor: const Color(0xFFE07414),
-                                                ),
-                                                icon: const Icon(Icons.image_outlined, size: 16),
-                                                label: const Text('حفظ كصورة', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700)),
-                                                onPressed: () => _printExistingOrderById(oid, asImage: true),
-                                              ),
-                                              OutlinedButton.icon(
-                                                style: OutlinedButton.styleFrom(
-                                                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                                                  foregroundColor: const Color(0xFF0F3B7A),
-                                                ),
-                                                icon: const Icon(Icons.picture_as_pdf_outlined, size: 16),
-                                                label: const Text('حفظ PDF', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700)),
-                                                onPressed: () => _printExistingOrderById(oid, savePdf: true),
-                                              ),
-                                              if (!blockedEdit) ...[
-                                                ElevatedButton.icon(
-                                                  style: ElevatedButton.styleFrom(
-                                                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                                    color: isDelivered
+                                        ? (isDark ? AppTheme.success.withOpacity(0.14) : const Color(0xFFF0FDF4))
+                                        : (isDup ? (isDark ? AppTheme.danger.withOpacity(0.1) : const Color(0xFFFFF7ED)) : null),
+                                    shape: RoundedRectangleBorder(
+                                      borderRadius: BorderRadius.circular(14),
+                                      side: BorderSide(
+                                        color: isDelivered
+                                            ? AppTheme.success.withOpacity(0.55)
+                                            : (isDup ? AppTheme.danger.withOpacity(0.55) : Colors.grey.withOpacity(0.18)),
+                                        width: (isDelivered || isDup) ? 1.3 : 1,
+                                      ),
+                                    ),
+                                    child: InkWell(
+                                      borderRadius: BorderRadius.circular(14),
+                                      onTap: openDetails,
+                                      child: Padding(
+                                        padding: const EdgeInsets.all(10),
+                                        child: Column(
+                                          crossAxisAlignment: CrossAxisAlignment.start,
+                                          children: [
+                                            Row(
+                                              children: [
+                                                Text(
+                                                  '#$oid',
+                                                  style: TextStyle(
+                                                    fontWeight: FontWeight.w900,
+                                                    color: isDelivered ? AppTheme.success : AppTheme.primary,
                                                   ),
-                                                  icon: const Icon(Icons.edit, size: 16),
-                                                  label: const Text('تعديل', style: TextStyle(fontSize: 11.5)),
-                                                  onPressed: () {
-                                                    Navigator.pop(ctx);
-                                                    _loadOrderForEdit(oid);
-                                                  },
+                                                ),
+                                                if (isDup) ...[
+                                                  const SizedBox(width: 5),
+                                                  Container(
+                                                    padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
+                                                    decoration: BoxDecoration(
+                                                      color: AppTheme.danger,
+                                                      borderRadius: BorderRadius.circular(6),
+                                                    ),
+                                                    child: const Text(
+                                                      '⚠ مكرر',
+                                                      style: TextStyle(color: Colors.white, fontSize: 9.5, fontWeight: FontWeight.w900),
+                                                    ),
+                                                  ),
+                                                ],
+                                                const SizedBox(width: 6),
+                                                Expanded(
+                                                  child: Text(
+                                                    (o['customer_name'] ?? 'عميل').toString(),
+                                                    style: const TextStyle(fontWeight: FontWeight.w800),
+                                                    overflow: TextOverflow.ellipsis,
+                                                  ),
+                                                ),
+                                                Container(
+                                                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2.5),
+                                                  decoration: BoxDecoration(
+                                                    color: isDelivered ? AppTheme.success : stCol.withOpacity(0.12),
+                                                    borderRadius: BorderRadius.circular(12),
+                                                  ),
+                                                  child: Text(
+                                                    isDelivered ? '✓ $status' : status,
+                                                    style: TextStyle(
+                                                      fontSize: 10.5,
+                                                      fontWeight: FontWeight.w800,
+                                                      color: isDelivered ? Colors.white : stCol,
+                                                    ),
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
+                                            const SizedBox(height: 4),
+                                            Row(
+                                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                              children: [
+                                                Expanded(
+                                                  child: Text(
+                                                    '${o['customer_phone'] ?? ''} | ${Fmt.dateShort(o['order_date'] ?? o['created_at'])}',
+                                                    maxLines: 1,
+                                                    overflow: TextOverflow.ellipsis,
+                                                    style: const TextStyle(fontSize: 11.5, color: Colors.grey),
+                                                  ),
+                                                ),
+                                                const SizedBox(width: 6),
+                                                Text(
+                                                  Fmt.money(o['total_amount']),
+                                                  style: const TextStyle(fontWeight: FontWeight.w900, color: AppTheme.success),
+                                                ),
+                                              ],
+                                            ),
+                                            const SizedBox(height: 4),
+                                            Container(
+                                              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                                              decoration: BoxDecoration(
+                                                color: (pay.isPrepaid || pay.isMixed ? AppTheme.purple : Colors.blueGrey).withOpacity(0.11),
+                                                borderRadius: BorderRadius.circular(6),
+                                              ),
+                                              child: Text(
+                                                pay.shortBadgeText,
+                                                style: TextStyle(
+                                                  fontSize: 10.5,
+                                                  fontWeight: FontWeight.w800,
+                                                  color: pay.isPrepaid || pay.isMixed ? AppTheme.purple : Colors.blueGrey,
+                                                ),
+                                              ),
+                                            ),
+                                            const SizedBox(height: 8),
+                                            Wrap(
+                                              spacing: 6,
+                                              runSpacing: 6,
+                                              children: [
+                                                OutlinedButton.icon(
+                                                  style: OutlinedButton.styleFrom(
+                                                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                                                    foregroundColor: AppTheme.purple,
+                                                  ),
+                                                  icon: const Icon(Icons.visibility_outlined, size: 16),
+                                                  label: const Text('تفاصيل', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w800)),
+                                                  onPressed: openDetails,
                                                 ),
                                                 OutlinedButton.icon(
                                                   style: OutlinedButton.styleFrom(
                                                     padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                                                    foregroundColor: const Color(0xFFE07414),
                                                   ),
-                                                  icon: const Icon(Icons.delivery_dining, size: 16),
-                                                  label: const Text('إسناد', style: TextStyle(fontSize: 11.5)),
-                                                  onPressed: () => _assignDriverQuick(oid, () => fetchOrders(ctx, setSheetState)),
+                                                  icon: const Icon(Icons.image_outlined, size: 16),
+                                                  label: const Text('صورة', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700)),
+                                                  onPressed: () => _printExistingOrderById(oid, asImage: true),
                                                 ),
+                                                OutlinedButton.icon(
+                                                  style: OutlinedButton.styleFrom(
+                                                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                                                    foregroundColor: const Color(0xFF0F3B7A),
+                                                  ),
+                                                  icon: const Icon(Icons.picture_as_pdf_outlined, size: 16),
+                                                  label: const Text('PDF', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700)),
+                                                  onPressed: () => _printExistingOrderById(oid, savePdf: true),
+                                                ),
+                                                if (!blockedEdit) ...[
+                                                  ElevatedButton.icon(
+                                                    style: ElevatedButton.styleFrom(
+                                                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                                                    ),
+                                                    icon: const Icon(Icons.edit, size: 16),
+                                                    label: const Text('تعديل', style: TextStyle(fontSize: 11.5)),
+                                                    onPressed: () {
+                                                      Navigator.pop(ctx);
+                                                      _loadOrderForEdit(oid);
+                                                    },
+                                                  ),
+                                                  OutlinedButton.icon(
+                                                    style: OutlinedButton.styleFrom(
+                                                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                                                    ),
+                                                    icon: const Icon(Icons.delivery_dining, size: 16),
+                                                    label: const Text('إسناد', style: TextStyle(fontSize: 11.5)),
+                                                    onPressed: () => _assignDriverQuick(oid, () => fetchOrders(ctx, setSheetState)),
+                                                  ),
+                                                ],
                                               ],
-                                            ],
-                                          ),
-                                        ],
+                                            ),
+                                          ],
+                                        ),
                                       ),
                                     ),
                                   );
@@ -3400,7 +3522,13 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
 
   Future<void> _loadOrderForEdit(int orderId) async {
     try {
-      final res = await ApiClient.instance.get('/online-orders/$orderId', query: {'no_filter': 1});
+      if (_wallets.isEmpty) {
+        try {
+          final wRes = await ApiClient.instance.get('/wallets', bypassCircuit: true);
+          _wallets = ApiClient.extractList(wRes);
+        } catch (_) {}
+      }
+      final res = await ApiClient.instance.get('/online-orders/$orderId', query: {'no_filter': 1}, bypassCircuit: true);
       final ord = (res is Map && res['order'] is Map) ? Map<String, dynamic>.from(res['order']) : Map<String, dynamic>.from(res as Map);
       final split = PdfInvoiceService.splitOrderAndDriverNotes((ord['notes'] ?? '').toString(), null);
       final rawItems = ApiClient.extractList(ord['items'] ?? res, ['items', 'order_items', 'data']);
@@ -4071,7 +4199,7 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
         if (_driverId != null) 'driver_id': _driverId,
         if (_editingOrderId == null) 'client_request_id': clientReqId,
         'items': itemsPayload,
-        if (_orderImages.isNotEmpty) 'order_images': List<String>.from(_orderImages),
+        if (_orderImages.isNotEmpty || _editingOrderId != null) 'order_images': List<String>.from(_orderImages),
       };
 
       final isEdit = _editingOrderId != null;
@@ -4796,26 +4924,35 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
 
     return Scaffold(
       appBar: AppBar(
+        titleSpacing: 0,
         leading: widget.embedded && widget.onOpenDrawer != null
-            ? IconButton(tooltip: 'القائمة الجانبية', icon: const Icon(Icons.menu), onPressed: widget.onOpenDrawer)
+            ? IconButton(
+                tooltip: 'القائمة الجانبية',
+                visualDensity: VisualDensity.compact,
+                icon: const Icon(Icons.menu),
+                onPressed: widget.onOpenDrawer,
+              )
             : null,
         title: Text(
           _editingOfflineLocalId != null
-              ? 'تعديل طلب محلي'
-              : (_editingOrderId != null ? 'تعديل طلب #$_editingOrderId' : 'إنشاء طلب إنترنت'),
-          style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
+              ? 'تعديل محلي'
+              : (_editingOrderId != null ? 'تعديل #$_editingOrderId' : 'إنشاء طلب'),
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800),
         ),
         actions: [
           ListenableBuilder(
             listenable: OfflineOrderQueue.instance,
             builder: (_, __) => ServerRouteChipButton(
+              compact: true,
               pendingOfflineCount: OfflineOrderQueue.instance.pendingCount,
               onOpenOfflineQueue: _openOfflineOrdersModal,
               onServerChanged: () => _loadData(forceSettings: true),
             ),
           ),
           Padding(
-            padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 2),
+            padding: const EdgeInsets.symmetric(vertical: 11, horizontal: 2),
             child: InkWell(
               borderRadius: BorderRadius.circular(18),
               onTap: () {
@@ -4833,7 +4970,7 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                 );
               },
               child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
                 decoration: BoxDecoration(
                   color: _promoDisplayEnabled
                       ? const Color(0xFF16A34A)
@@ -4850,12 +4987,12 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                   children: [
                     Icon(
                       _promoDisplayEnabled ? Icons.local_offer : Icons.local_offer_outlined,
-                      size: 13,
+                      size: 12,
                       color: Colors.white,
                     ),
-                    const SizedBox(width: 4),
+                    const SizedBox(width: 3),
                     const Text(
-                      'عرض التوفير',
+                      'التوفير',
                       style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w800, color: Colors.white),
                     ),
                   ],
@@ -4863,8 +5000,22 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
               ),
             ),
           ),
-          IconButton(tooltip: 'إعدادات شاشة الطلب', icon: const Icon(Icons.tune), onPressed: _openSettingsSheet),
-          IconButton(tooltip: 'تحديث', icon: const Icon(Icons.refresh), onPressed: () => _loadData(forceSettings: true)),
+          IconButton(
+            tooltip: 'إعدادات شاشة الطلب',
+            visualDensity: VisualDensity.compact,
+            padding: const EdgeInsets.all(4),
+            constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
+            icon: const Icon(Icons.tune, size: 21),
+            onPressed: _openSettingsSheet,
+          ),
+          IconButton(
+            tooltip: 'تحديث',
+            visualDensity: VisualDensity.compact,
+            padding: const EdgeInsets.all(4),
+            constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
+            icon: const Icon(Icons.refresh, size: 21),
+            onPressed: () => _loadData(forceSettings: true),
+          ),
           const NotificationBellButton(),
         ],
       ),
