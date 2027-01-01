@@ -13,6 +13,8 @@ class ServerSettingsScreen extends StatefulWidget {
 class _ServerSettingsScreenState extends State<ServerSettingsScreen> {
   final _tunnelCtrl = TextEditingController();
   final _lanCtrl = TextEditingController();
+  final _cloudPosCtrl = TextEditingController();
+  bool _cloudPosEnabled = true;
   ConnectionMode _mode = ConnectionMode.auto;
   bool _testing = false;
   bool _scanning = false;
@@ -31,6 +33,8 @@ class _ServerSettingsScreenState extends State<ServerSettingsScreen> {
     final api = ApiClient.instance;
     _tunnelCtrl.text = api.tunnelUrl;
     _lanCtrl.text = api.lanUrl;
+    _cloudPosCtrl.text = api.cloudPosUrl;
+    _cloudPosEnabled = api.cloudPosEnabled;
     _mode = api.connectionMode;
     _loadLocalIps();
     _loadPromoSettings();
@@ -56,6 +60,7 @@ class _ServerSettingsScreenState extends State<ServerSettingsScreen> {
   void dispose() {
     _tunnelCtrl.dispose();
     _lanCtrl.dispose();
+    _cloudPosCtrl.dispose();
     super.dispose();
   }
 
@@ -108,6 +113,8 @@ class _ServerSettingsScreenState extends State<ServerSettingsScreen> {
         await ApiClient.instance.saveServerConfig(
           tunnelUrl: _tunnelCtrl.text.trim(),
           lanUrl: _lanCtrl.text.trim(),
+          cloudPosUrl: _cloudPosCtrl.text.trim(),
+          cloudPosEnabled: _cloudPosEnabled,
           mode: ConnectionMode.auto,
         );
         final route = await ApiClient.instance.resolveBestConnection(allowSubnetScan: true, silent: false);
@@ -118,11 +125,17 @@ class _ServerSettingsScreenState extends State<ServerSettingsScreen> {
           _statusMsg = route == ActiveRouteState.lan
               ? 'متصل تلقائياً عبر الشبكة المحلية السريعة: ${ApiClient.instance.activeBaseUrl}'
               : (route == ActiveRouteState.tunnel
-                  ? 'متصل تلقائياً عبر القناة السحابية: ${ApiClient.instance.activeBaseUrl}'
-                  : 'لا يوجد اتصال بالمحلي أو السحابي حالياً (سيعمل التطبيق بوضع الأوفلاين)');
+                  ? 'متصل تلقائياً عبر نفق Cloudflare: ${ApiClient.instance.activeBaseUrl}'
+                  : (route == ActiveRouteState.cloudPos
+                      ? 'متصل تلقائياً عبر السحابي (pos-api): ${ApiClient.instance.activeBaseUrl}'
+                      : 'لا يوجد اتصال بالمحلي أو النفق أو السحابي حالياً (سيعمل التطبيق بوضع الأوفلاين)'));
         });
       } else {
-        final target = _mode == ConnectionMode.lan ? _lanCtrl.text.trim() : _tunnelCtrl.text.trim();
+        final target = _mode == ConnectionMode.lan
+            ? _lanCtrl.text.trim()
+            : (_mode == ConnectionMode.cloudPos
+                ? _cloudPosCtrl.text.trim()
+                : _tunnelCtrl.text.trim());
         if (target.isEmpty) {
           setState(() {
             _statusOk = false;
@@ -130,7 +143,10 @@ class _ServerSettingsScreenState extends State<ServerSettingsScreen> {
           });
           return;
         }
-        final res = await ApiClient.instance.checkHealth(customBaseUrl: target);
+        final res = await ApiClient.instance.checkHealth(
+          customBaseUrl: target,
+          isCloudPos: _mode == ConnectionMode.cloudPos,
+        );
         if (!mounted) return;
         setState(() {
           _statusOk = true;
@@ -152,6 +168,8 @@ class _ServerSettingsScreenState extends State<ServerSettingsScreen> {
     await ApiClient.instance.saveServerConfig(
       tunnelUrl: _tunnelCtrl.text.trim(),
       lanUrl: _lanCtrl.text.trim(),
+      cloudPosUrl: _cloudPosCtrl.text.trim(),
+      cloudPosEnabled: _cloudPosEnabled,
       mode: _mode,
     );
     if (_mode == ConnectionMode.auto) {
@@ -178,7 +196,9 @@ class _ServerSettingsScreenState extends State<ServerSettingsScreen> {
         builder: (context, _) {
           final routeColor = api.activeRoute == ActiveRouteState.lan
               ? AppTheme.success
-              : (api.activeRoute == ActiveRouteState.tunnel ? AppTheme.primary : AppTheme.warning);
+              : (api.activeRoute == ActiveRouteState.cloudPos
+                  ? AppTheme.purple
+                  : (api.activeRoute == ActiveRouteState.tunnel ? AppTheme.primary : AppTheme.warning));
           return ListView(
             padding: const EdgeInsets.all(16),
             children: [
@@ -198,7 +218,9 @@ class _ServerSettingsScreenState extends State<ServerSettingsScreen> {
                       child: Icon(
                         api.activeRoute == ActiveRouteState.lan
                             ? Icons.wifi
-                            : (api.activeRoute == ActiveRouteState.tunnel ? Icons.cloud_done_outlined : Icons.cloud_off),
+                            : (api.activeRoute == ActiveRouteState.cloudPos
+                                ? Icons.cloud_done_rounded
+                                : (api.activeRoute == ActiveRouteState.tunnel ? Icons.lan_outlined : Icons.cloud_off)),
                         color: routeColor,
                       ),
                     ),
@@ -238,21 +260,28 @@ class _ServerSettingsScreenState extends State<ServerSettingsScreen> {
                       const Text('وضع الاتصال', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800)),
                       const SizedBox(height: 4),
                       const Text(
-                        'الوضع التلقائي يتعرف على الشبكة المحلية داخل المحل تلقائياً، ويتحول للسحابي خارج المحل بدون تدخل.',
+                        'الوضع التلقائي يختار الأسرع: الشبكة المحلية ← نفق السيرفر ← pos-api السحابي بدون تدخل.',
                         style: TextStyle(fontSize: 11.5, color: Colors.grey),
                       ),
                       const SizedBox(height: 10),
-                      SizedBox(
-                        width: double.infinity,
-                        child: SegmentedButton<ConnectionMode>(
-                          segments: const [
-                            ButtonSegment(value: ConnectionMode.auto, label: Text('تلقائي'), icon: Icon(Icons.auto_awesome, size: 17)),
-                            ButtonSegment(value: ConnectionMode.lan, label: Text('محلي'), icon: Icon(Icons.wifi, size: 17)),
-                            ButtonSegment(value: ConnectionMode.tunnel, label: Text('سحابي'), icon: Icon(Icons.cloud_outlined, size: 17)),
-                          ],
-                          selected: {_mode},
-                          onSelectionChanged: (s) => setState(() => _mode = s.first),
-                        ),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          (ConnectionMode.auto, 'تلقائي', Icons.auto_awesome),
+                          (ConnectionMode.lan, 'محلي (LAN)', Icons.wifi),
+                          (ConnectionMode.tunnel, 'نفق (Tunnel)', Icons.lan_outlined),
+                          (ConnectionMode.cloudPos, 'POS سحابي', Icons.cloud_done_rounded),
+                        ].map((opt) {
+                          final selected = _mode == opt.$1;
+                          return ChoiceChip(
+                            avatar: Icon(opt.$3, size: 16, color: selected ? Colors.white : null),
+                            label: Text(opt.$2, style: TextStyle(fontWeight: FontWeight.w700, color: selected ? Colors.white : null)),
+                            selected: selected,
+                            selectedColor: opt.$1 == ConnectionMode.cloudPos ? AppTheme.purple : AppTheme.primary,
+                            onSelected: (_) => setState(() => _mode = opt.$1),
+                          );
+                        }).toList(),
                       ),
                     ],
                   ),
@@ -265,7 +294,29 @@ class _ServerSettingsScreenState extends State<ServerSettingsScreen> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      const Text('رابط قناة Cloudflare الثابت (خارج المحل)', style: TextStyle(fontWeight: FontWeight.w700)),
+                      const Text('رابط السيرفر السحابي (pos-api)', style: TextStyle(fontWeight: FontWeight.w700)),
+                      const SizedBox(height: 6),
+                      TextField(
+                        controller: _cloudPosCtrl,
+                        textDirection: TextDirection.ltr,
+                        keyboardType: TextInputType.url,
+                        decoration: const InputDecoration(
+                          hintText: 'https://api2.ibnalmukhtar.com',
+                          prefixIcon: Icon(Icons.cloud_outlined, color: AppTheme.purple),
+                        ),
+                      ),
+                      SwitchListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text(
+                          'تفعيل التحويل التلقائي إلى pos-api عند تعذّر المحلي والنفق',
+                          style: TextStyle(fontWeight: FontWeight.w700, fontSize: 12.5),
+                        ),
+                        value: _cloudPosEnabled,
+                        onChanged: (v) => setState(() => _cloudPosEnabled = v),
+                      ),
+                      const SizedBox(height: 10),
+                      const Text('رابط قناة Cloudflare الثابت (Tunnel)', style: TextStyle(fontWeight: FontWeight.w700)),
                       const SizedBox(height: 8),
                       TextField(
                         controller: _tunnelCtrl,

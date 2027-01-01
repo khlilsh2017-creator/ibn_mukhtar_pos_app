@@ -449,6 +449,8 @@ class _ExpensesScreenState extends State<ExpensesScreen> {
                       Expanded(
                         child: TextField(
                           controller: amountCtrl,
+                          textDirection: TextDirection.ltr,
+                          textAlign: TextAlign.right,
                           keyboardType: const TextInputType.numberWithOptions(decimal: true),
                           decoration: const InputDecoration(labelText: 'المبلغ الإجمالي *'),
                         ),
@@ -506,6 +508,8 @@ class _ExpensesScreenState extends State<ExpensesScreen> {
                         Expanded(
                           child: TextField(
                             controller: cashCtrl,
+                            textDirection: TextDirection.ltr,
+                            textAlign: TextAlign.right,
                             keyboardType: TextInputType.number,
                             decoration: const InputDecoration(labelText: 'الجزء النقدي'),
                           ),
@@ -514,6 +518,8 @@ class _ExpensesScreenState extends State<ExpensesScreen> {
                         Expanded(
                           child: TextField(
                             controller: walletCtrl,
+                            textDirection: TextDirection.ltr,
+                            textAlign: TextAlign.right,
                             keyboardType: TextInputType.number,
                             decoration: const InputDecoration(labelText: 'جزء المحفظة'),
                           ),

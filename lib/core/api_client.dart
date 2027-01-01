@@ -8,9 +8,9 @@ import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'local_store.dart';
 
-enum ConnectionMode { auto, lan, tunnel }
+enum ConnectionMode { auto, lan, tunnel, cloudPos }
 
-enum ActiveRouteState { lan, tunnel, offline }
+enum ActiveRouteState { lan, tunnel, cloudPos, offline }
 
 class DiscoveredLanServer {
   final String url;
@@ -41,6 +41,8 @@ class ApiClient extends ChangeNotifier {
 
   static const _keyTunnelUrl = 'pos_tunnel_url';
   static const _keyLanUrl = 'pos_lan_url';
+  static const _keyCloudPosUrl = 'pos_cloud_api_url';
+  static const _keyCloudPosEnabled = 'pos_cloud_api_enabled';
   static const _keyUseLan = 'pos_use_lan';
   static const _keyConnMode = 'pos_connection_mode';
   static const _keySubnetLanMap = 'pos_subnet_lan_map';
@@ -127,18 +129,20 @@ class ApiClient extends ChangeNotifier {
   }
 
   void _ensureLanRecoveryTimer() {
+    final isFallbackRoute = _activeRoute == ActiveRouteState.tunnel || _activeRoute == ActiveRouteState.cloudPos;
     if (_isAppPaused ||
         _connectionMode != ConnectionMode.auto ||
-        _activeRoute != ActiveRouteState.tunnel) {
+        !isFallbackRoute) {
       _lanRecoveryTimer?.cancel();
       _lanRecoveryTimer = null;
       return;
     }
     if (_lanRecoveryTimer != null) return;
     _lanRecoveryTimer = Timer.periodic(const Duration(seconds: 60), (_) async {
+      final stillFallback = _activeRoute == ActiveRouteState.tunnel || _activeRoute == ActiveRouteState.cloudPos;
       if (_isAppPaused ||
           _connectionMode != ConnectionMode.auto ||
-          _activeRoute != ActiveRouteState.tunnel) {
+          !stillFallback) {
         _lanRecoveryTimer?.cancel();
         _lanRecoveryTimer = null;
         return;
@@ -174,6 +178,14 @@ class ApiClient extends ChangeNotifier {
             return;
           }
         }
+        // If currently on cloud pos-api fallback, check if primary Tunnel recovered
+        if (_activeRoute == ActiveRouteState.cloudPos && _normalizeBaseUrl(_tunnelUrl).isNotEmpty) {
+          if (await _quickHealthPing(_tunnelUrl, timeout: const Duration(seconds: 3))) {
+            _circuitOpenUntil = null;
+            _setActiveRoute(ActiveRouteState.tunnel);
+            return;
+          }
+        }
       } catch (_) {}
     });
   }
@@ -191,7 +203,7 @@ class ApiClient extends ChangeNotifier {
       if (_activeRoute == ActiveRouteState.offline || isCircuitOpen) {
         _ensureBackgroundProbe();
       } else if (_connectionMode == ConnectionMode.auto &&
-          _activeRoute == ActiveRouteState.tunnel) {
+          (_activeRoute == ActiveRouteState.tunnel || _activeRoute == ActiveRouteState.cloudPos)) {
         _ensureLanRecoveryTimer();
       }
     }
@@ -247,9 +259,12 @@ class ApiClient extends ChangeNotifier {
 
   static const String defaultTunnelUrl = 'https://cashier.ibnalmukhtar.com';
   static const String defaultLanUrl = 'http://192.168.1.102:3000';
+  static const String defaultCloudPosUrl = 'https://api2.ibnalmukhtar.com';
 
   String _tunnelUrl = defaultTunnelUrl;
   String _lanUrl = defaultLanUrl;
+  String _cloudPosUrl = defaultCloudPosUrl;
+  bool _cloudPosEnabled = true;
   ConnectionMode _connectionMode = ConnectionMode.auto;
   ActiveRouteState _activeRoute = ActiveRouteState.tunnel;
   bool _resolvingRoute = false;
@@ -266,6 +281,11 @@ class ApiClient extends ChangeNotifier {
 
   String get tunnelUrl => _tunnelUrl;
   String get lanUrl => _lanUrl;
+  String get cloudPosUrl => _cloudPosUrl;
+  bool get cloudPosEnabled => _cloudPosEnabled;
+  bool get hasCloudPosUrl => _normalizeBaseUrl(_cloudPosUrl).isNotEmpty;
+  bool get canUseCloudPosFallback => _cloudPosEnabled && hasCloudPosUrl;
+  bool get isCloudPosActive => _activeRoute == ActiveRouteState.cloudPos;
   ConnectionMode get connectionMode => _connectionMode;
   ActiveRouteState get activeRoute => _activeRoute;
   bool get isResolvingRoute => _resolvingRoute;
@@ -282,17 +302,36 @@ class ApiClient extends ChangeNotifier {
       case ActiveRouteState.lan:
         return 'محلي سريع (LAN)';
       case ActiveRouteState.tunnel:
-        return 'سحابي (Cloudflare)';
+        return 'نفق السيرفر (Tunnel)';
+      case ActiveRouteState.cloudPos:
+        return 'سحابي (pos-api)';
       case ActiveRouteState.offline:
         return 'بدون اتصال (محلي)';
+    }
+  }
+
+  String get activeRouteShortLabel {
+    switch (_activeRoute) {
+      case ActiveRouteState.lan:
+        return 'محلي';
+      case ActiveRouteState.tunnel:
+        return 'نفق';
+      case ActiveRouteState.cloudPos:
+        return 'POS سحابي';
+      case ActiveRouteState.offline:
+        return 'أوفلاين';
     }
   }
 
   String get activeBaseUrl {
     if (_connectionMode == ConnectionMode.lan) return _normalizeBaseUrl(_lanUrl);
     if (_connectionMode == ConnectionMode.tunnel) return _normalizeBaseUrl(_tunnelUrl);
-    final raw = _activeRoute == ActiveRouteState.lan ? _lanUrl : _tunnelUrl;
-    return _normalizeBaseUrl(raw);
+    if (_connectionMode == ConnectionMode.cloudPos) return _normalizeBaseUrl(_cloudPosUrl);
+    if (_activeRoute == ActiveRouteState.lan) return _normalizeBaseUrl(_lanUrl);
+    if (_activeRoute == ActiveRouteState.cloudPos && hasCloudPosUrl) {
+      return _normalizeBaseUrl(_cloudPosUrl);
+    }
+    return _normalizeBaseUrl(_tunnelUrl);
   }
 
   static String _normalizeBaseUrl(String raw) {
@@ -343,6 +382,11 @@ class ApiClient extends ChangeNotifier {
     _tunnelUrl = (savedTunnel != null && savedTunnel.trim().isNotEmpty) ? savedTunnel : defaultTunnelUrl;
     final savedLan = prefs.getString(_keyLanUrl);
     _lanUrl = (savedLan != null && savedLan.trim().isNotEmpty) ? savedLan : defaultLanUrl;
+    final savedCloudPos = prefs.getString(_keyCloudPosUrl);
+    _cloudPosUrl = (savedCloudPos != null && savedCloudPos.trim().isNotEmpty)
+        ? savedCloudPos
+        : defaultCloudPosUrl;
+    _cloudPosEnabled = prefs.getBool(_keyCloudPosEnabled) ?? true;
 
     final savedMode = prefs.getString(_keyConnMode);
     if (savedMode == 'lan') {
@@ -351,6 +395,9 @@ class ApiClient extends ChangeNotifier {
     } else if (savedMode == 'tunnel') {
       _connectionMode = ConnectionMode.tunnel;
       _activeRoute = ActiveRouteState.tunnel;
+    } else if (savedMode == 'cloudPos') {
+      _connectionMode = ConnectionMode.cloudPos;
+      _activeRoute = ActiveRouteState.cloudPos;
     } else if (savedMode == 'auto') {
       _connectionMode = ConnectionMode.auto;
       _activeRoute = ActiveRouteState.tunnel;
@@ -418,23 +465,37 @@ class ApiClient extends ChangeNotifier {
 
   /// Verifies that the endpoint is genuinely the Ibn Al-Mukhtar POS backend
   /// by checking HTTP 2xx AND JSON payload `{"status": "ok"}` (and `database == "ok"` if present).
-  Future<bool> _quickHealthPing(String baseUrl, {Duration timeout = const Duration(milliseconds: 1300)}) async {
+  Future<bool> _quickHealthPing(
+    String baseUrl, {
+    Duration timeout = const Duration(milliseconds: 1300),
+    bool isCloudPos = false,
+  }) async {
     final clean = _normalizeBaseUrl(baseUrl);
     if (clean.isEmpty) return false;
     try {
       final res = await _http
           .get(Uri.parse('$clean/healthz'), headers: _headers(withAuth: false))
           .timeout(timeout);
-      if (res.statusCode < 200 || res.statusCode >= 300) return false;
-      final decoded = _tryDecode(res.body);
-      if (decoded is! Map) return false;
-      final status = (decoded['status'] ?? '').toString().trim().toLowerCase();
-      if (status != 'ok') return false;
-      if (decoded.containsKey('database') && decoded['database'] != null) {
-        final db = decoded['database'].toString().trim().toLowerCase();
-        if (db != 'ok') return false;
+      if (res.statusCode >= 200 && res.statusCode < 300) {
+        final decoded = _tryDecode(res.body);
+        if (isCloudPos) return true;
+        if (decoded is! Map) return false;
+        final status = (decoded['status'] ?? '').toString().trim().toLowerCase();
+        if (status != 'ok') return false;
+        if (decoded.containsKey('database') && decoded['database'] != null) {
+          final db = decoded['database'].toString().trim().toLowerCase();
+          if (db != 'ok') return false;
+        }
+        return true;
       }
-      return true;
+      // Cloud pos-api worker builds without /healthz still respond on /currencies
+      if (isCloudPos && (res.statusCode == 404 || res.statusCode == 405)) {
+        final probe = await _http
+            .get(Uri.parse('$clean/currencies'), headers: _headers(withAuth: true))
+            .timeout(timeout);
+        return (probe.statusCode >= 200 && probe.statusCode < 300) || probe.statusCode == 401;
+      }
+      return false;
     } catch (_) {
       return false;
     }
@@ -563,6 +624,13 @@ class ApiClient extends ChangeNotifier {
         return _activeRoute;
       }
 
+      if (_connectionMode == ConnectionMode.cloudPos) {
+        final ok = hasCloudPosUrl &&
+            await _quickHealthPing(_cloudPosUrl, timeout: const Duration(seconds: 4), isCloudPos: true);
+        _setActiveRoute(ok ? ActiveRouteState.cloudPos : ActiveRouteState.offline);
+        return _activeRoute;
+      }
+
       if (_connectionMode == ConnectionMode.lan) {
         if (await _quickHealthPing(_lanUrl, timeout: const Duration(milliseconds: 1500))) {
           _setActiveRoute(ActiveRouteState.lan);
@@ -636,6 +704,19 @@ class ApiClient extends ChangeNotifier {
         return _activeRoute;
       }
 
+      // 3. Fallback to independent Cloud POS API worker (pos-api) when enabled
+      if (canUseCloudPosFallback) {
+        final cloudOk = await _quickHealthPing(
+          _cloudPosUrl,
+          timeout: const Duration(seconds: 4),
+          isCloudPos: true,
+        );
+        if (cloudOk) {
+          _setActiveRoute(ActiveRouteState.cloudPos);
+          return _activeRoute;
+        }
+      }
+
       _setActiveRoute(ActiveRouteState.offline);
       return _activeRoute;
     } finally {
@@ -653,7 +734,8 @@ class ApiClient extends ChangeNotifier {
   void _setActiveRoute(ActiveRouteState next) {
     final changed = _activeRoute != next;
     _activeRoute = next;
-    if (next == ActiveRouteState.tunnel && _connectionMode == ConnectionMode.auto) {
+    if ((next == ActiveRouteState.tunnel || next == ActiveRouteState.cloudPos) &&
+        _connectionMode == ConnectionMode.auto) {
       _ensureLanRecoveryTimer();
     } else {
       _lanRecoveryTimer?.cancel();
@@ -699,24 +781,42 @@ class ApiClient extends ChangeNotifier {
   Future<void> saveServerConfig({
     required String tunnelUrl,
     required String lanUrl,
+    String? cloudPosUrl,
+    bool? cloudPosEnabled,
     bool? useLan,
     ConnectionMode? mode,
   }) async {
     final prefs = await SharedPreferences.getInstance();
+    final prevBase = activeBaseUrl;
     _tunnelUrl = _normalizeBaseUrl(tunnelUrl);
     _lanUrl = _normalizeBaseUrl(lanUrl);
+    if (cloudPosUrl != null) {
+      _cloudPosUrl = _normalizeBaseUrl(cloudPosUrl);
+    }
+    if (cloudPosEnabled != null) {
+      _cloudPosEnabled = cloudPosEnabled;
+    }
     if (mode != null) {
       _connectionMode = mode;
     } else if (useLan != null) {
       _connectionMode = useLan ? ConnectionMode.lan : ConnectionMode.tunnel;
     }
+    _circuitOpenUntil = null;
     if (_connectionMode == ConnectionMode.lan) {
       _activeRoute = ActiveRouteState.lan;
     } else if (_connectionMode == ConnectionMode.tunnel) {
       _activeRoute = ActiveRouteState.tunnel;
+    } else if (_connectionMode == ConnectionMode.cloudPos) {
+      _activeRoute = ActiveRouteState.cloudPos;
+    }
+    if (activeBaseUrl != prevBase) {
+      _etagCache.clear();
+      _etagBodyCache.clear();
     }
     await prefs.setString(_keyTunnelUrl, _tunnelUrl);
     await prefs.setString(_keyLanUrl, _lanUrl);
+    await prefs.setString(_keyCloudPosUrl, _cloudPosUrl);
+    await prefs.setBool(_keyCloudPosEnabled, _cloudPosEnabled);
     await prefs.setString(_keyConnMode, _connectionMode.name);
     await prefs.setBool(_keyUseLan, _connectionMode == ConnectionMode.lan);
     notifyListeners();
@@ -826,7 +926,10 @@ class ApiClient extends ChangeNotifier {
     return uri.replace(queryParameters: {...uri.queryParameters, ...qp});
   }
 
-  Future<Map<String, dynamic>> checkHealth({String? customBaseUrl}) async {
+  Future<Map<String, dynamic>> checkHealth({
+    String? customBaseUrl,
+    bool isCloudPos = false,
+  }) async {
     final base = customBaseUrl != null ? _normalizeBaseUrl(customBaseUrl) : activeBaseUrl;
     if (base.isEmpty) throw ApiException(0, 'الرابط فارغ');
     final sw = Stopwatch()..start();
@@ -838,6 +941,16 @@ class ApiClient extends ChangeNotifier {
       final decoded = _tryDecode(res.body);
       if (res.statusCode >= 200 && res.statusCode < 300) {
         return {'ok': true, 'latencyMs': sw.elapsedMilliseconds, 'data': decoded};
+      }
+      if (isCloudPos && (res.statusCode == 404 || res.statusCode == 405)) {
+        final sw2 = Stopwatch()..start();
+        final probe = await _http
+            .get(Uri.parse('$base/currencies'), headers: _headers(withAuth: true))
+            .timeout(const Duration(seconds: 15));
+        sw2.stop();
+        if ((probe.statusCode >= 200 && probe.statusCode < 300) || probe.statusCode == 401) {
+          return {'ok': true, 'latencyMs': sw2.elapsedMilliseconds, 'data': {'status': 'ok'}};
+        }
       }
       throw ApiException(res.statusCode, _extractError(decoded, 'فشل الاتصال (${res.statusCode})'));
     } on TimeoutException {
@@ -860,8 +973,33 @@ class ApiClient extends ChangeNotifier {
   }
 
   void _markOnlineFromBase(String baseUsed) {
-    final isLanBase = baseUsed == _normalizeBaseUrl(_lanUrl);
-    _setActiveRoute(isLanBase ? ActiveRouteState.lan : ActiveRouteState.tunnel);
+    final clean = _normalizeBaseUrl(baseUsed);
+    if (clean == _normalizeBaseUrl(_lanUrl) && clean.isNotEmpty) {
+      _setActiveRoute(ActiveRouteState.lan);
+    } else if (hasCloudPosUrl && clean == _normalizeBaseUrl(_cloudPosUrl)) {
+      _setActiveRoute(ActiveRouteState.cloudPos);
+    } else {
+      _setActiveRoute(ActiveRouteState.tunnel);
+    }
+  }
+
+  String? _nextAutoFallbackBase(String currentBase, Set<String> visited) {
+    if (_connectionMode != ConnectionMode.auto) return null;
+    final cleanCurrent = _normalizeBaseUrl(currentBase);
+    final lan = _normalizeBaseUrl(_lanUrl);
+    final tunnel = _normalizeBaseUrl(_tunnelUrl);
+    final cloud = canUseCloudPosFallback ? _normalizeBaseUrl(_cloudPosUrl) : '';
+
+    if (cleanCurrent == lan) {
+      if (tunnel.isNotEmpty && !visited.contains(tunnel)) return tunnel;
+      if (cloud.isNotEmpty && !visited.contains(cloud)) return cloud;
+      return null;
+    }
+    if (cleanCurrent == tunnel) {
+      if (cloud.isNotEmpty && !visited.contains(cloud)) return cloud;
+      return null;
+    }
+    return null;
   }
 
   Future<dynamic> get(
@@ -877,7 +1015,7 @@ class ApiClient extends ChangeNotifier {
     }
 
     String currentBase = activeBaseUrl;
-    bool switchedToTunnel = false;
+    final visitedBases = <String>{_normalizeBaseUrl(currentBase)};
     Object? lastErr;
 
     for (int attempt = 0; attempt <= retries; attempt++) {
@@ -899,9 +1037,10 @@ class ApiClient extends ChangeNotifier {
         }
 
         if (_isServerDownStatus(res.statusCode)) {
-          if (!switchedToTunnel && _connectionMode == ConnectionMode.auto && isLanBase) {
-            switchedToTunnel = true;
-            currentBase = _normalizeBaseUrl(_tunnelUrl);
+          final nextBase = _nextAutoFallbackBase(currentBase, visitedBases);
+          if (nextBase != null) {
+            visitedBases.add(nextBase);
+            currentBase = nextBase;
             attempt = -1;
             continue;
           }
@@ -928,9 +1067,10 @@ class ApiClient extends ChangeNotifier {
         return parsed;
       } on TimeoutException catch (e) {
         lastErr = e;
-        if (!switchedToTunnel && _connectionMode == ConnectionMode.auto && currentBase == _normalizeBaseUrl(_lanUrl)) {
-          switchedToTunnel = true;
-          currentBase = _normalizeBaseUrl(_tunnelUrl);
+        final nextBase = _nextAutoFallbackBase(currentBase, visitedBases);
+        if (nextBase != null) {
+          visitedBases.add(nextBase);
+          currentBase = nextBase;
           attempt = -1;
           continue;
         }
@@ -942,9 +1082,10 @@ class ApiClient extends ChangeNotifier {
         throw ApiException(408, 'انتهت مهلة الطلب، تحقق من اتصال الخادم');
       } on SocketException catch (e) {
         lastErr = e;
-        if (!switchedToTunnel && _connectionMode == ConnectionMode.auto && currentBase == _normalizeBaseUrl(_lanUrl)) {
-          switchedToTunnel = true;
-          currentBase = _normalizeBaseUrl(_tunnelUrl);
+        final nextBase = _nextAutoFallbackBase(currentBase, visitedBases);
+        if (nextBase != null) {
+          visitedBases.add(nextBase);
+          currentBase = nextBase;
           attempt = -1;
           continue;
         }
@@ -956,9 +1097,10 @@ class ApiClient extends ChangeNotifier {
         throw ApiException(0, 'تعذر الاتصال بالخادم، يتم العمل بالوضع المحلي');
       } on http.ClientException catch (e) {
         lastErr = e;
-        if (!switchedToTunnel && _connectionMode == ConnectionMode.auto && currentBase == _normalizeBaseUrl(_lanUrl)) {
-          switchedToTunnel = true;
-          currentBase = _normalizeBaseUrl(_tunnelUrl);
+        final nextBase = _nextAutoFallbackBase(currentBase, visitedBases);
+        if (nextBase != null) {
+          visitedBases.add(nextBase);
+          currentBase = nextBase;
           attempt = -1;
           continue;
         }
@@ -1172,7 +1314,8 @@ class ApiClient extends ChangeNotifier {
     }
 
     String currentBase = activeBaseUrl;
-    for (int attempt = 0; attempt < 2; attempt++) {
+    final visitedBases = <String>{_normalizeBaseUrl(currentBase)};
+    for (int attempt = 0; attempt < 3; attempt++) {
       final uri = _buildUri(path, null, currentBase);
       final isLanBase = currentBase == _normalizeBaseUrl(_lanUrl);
       try {
@@ -1185,8 +1328,10 @@ class ApiClient extends ChangeNotifier {
             .timeout(Duration(seconds: isLanBase ? 12 : 16));
 
         if (_isServerDownStatus(res.statusCode)) {
-          if (attempt == 0 && _connectionMode == ConnectionMode.auto && isLanBase) {
-            currentBase = _normalizeBaseUrl(_tunnelUrl);
+          final nextBase = _nextAutoFallbackBase(currentBase, visitedBases);
+          if (nextBase != null) {
+            visitedBases.add(nextBase);
+            currentBase = nextBase;
             continue;
           }
           _tripCircuitBreaker();
@@ -1196,13 +1341,23 @@ class ApiClient extends ChangeNotifier {
         _resetCircuitBreaker(currentBase);
         return _handleResponse(res);
       } on SocketException catch (e) {
-        if (attempt == 0 && _connectionMode == ConnectionMode.auto && isLanBase) {
-          currentBase = _normalizeBaseUrl(_tunnelUrl);
+        final nextBase = _nextAutoFallbackBase(currentBase, visitedBases);
+        if (nextBase != null) {
+          visitedBases.add(nextBase);
+          currentBase = nextBase;
           continue;
         }
         _tripCircuitBreaker();
         throw ApiException(0, 'تعذر الاتصال بالخادم: $e');
       } on TimeoutException {
+        if (operationId != null && operationId.trim().isNotEmpty) {
+          final nextBase = _nextAutoFallbackBase(currentBase, visitedBases);
+          if (nextBase != null) {
+            visitedBases.add(nextBase);
+            currentBase = nextBase;
+            continue;
+          }
+        }
         _tripCircuitBreaker();
         throw ApiException(408, 'انتهت مهلة الإرسال، تحقق قبل إعادة المحاولة');
       } catch (e) {
@@ -1226,7 +1381,8 @@ class ApiClient extends ChangeNotifier {
     }
 
     String currentBase = activeBaseUrl;
-    for (int attempt = 0; attempt < 2; attempt++) {
+    final visitedBases = <String>{_normalizeBaseUrl(currentBase)};
+    for (int attempt = 0; attempt < 3; attempt++) {
       final uri = _buildUri(path, null, currentBase);
       final isLanBase = currentBase == _normalizeBaseUrl(_lanUrl);
       try {
@@ -1239,8 +1395,10 @@ class ApiClient extends ChangeNotifier {
             .timeout(Duration(seconds: isLanBase ? 12 : 16));
 
         if (_isServerDownStatus(res.statusCode)) {
-          if (attempt == 0 && _connectionMode == ConnectionMode.auto && isLanBase) {
-            currentBase = _normalizeBaseUrl(_tunnelUrl);
+          final nextBase = _nextAutoFallbackBase(currentBase, visitedBases);
+          if (nextBase != null) {
+            visitedBases.add(nextBase);
+            currentBase = nextBase;
             continue;
           }
           _tripCircuitBreaker();
@@ -1250,8 +1408,10 @@ class ApiClient extends ChangeNotifier {
         _resetCircuitBreaker(currentBase);
         return _handleResponse(res);
       } on SocketException catch (e) {
-        if (attempt == 0 && _connectionMode == ConnectionMode.auto && isLanBase) {
-          currentBase = _normalizeBaseUrl(_tunnelUrl);
+        final nextBase = _nextAutoFallbackBase(currentBase, visitedBases);
+        if (nextBase != null) {
+          visitedBases.add(nextBase);
+          currentBase = nextBase;
           continue;
         }
         _tripCircuitBreaker();
@@ -1279,7 +1439,8 @@ class ApiClient extends ChangeNotifier {
     }
 
     String currentBase = activeBaseUrl;
-    for (int attempt = 0; attempt < 2; attempt++) {
+    final visitedBases = <String>{_normalizeBaseUrl(currentBase)};
+    for (int attempt = 0; attempt < 3; attempt++) {
       final uri = _buildUri(path, null, currentBase);
       final isLanBase = currentBase == _normalizeBaseUrl(_lanUrl);
       try {
@@ -1288,8 +1449,10 @@ class ApiClient extends ChangeNotifier {
             .timeout(Duration(seconds: isLanBase ? 12 : 16));
 
         if (_isServerDownStatus(res.statusCode)) {
-          if (attempt == 0 && _connectionMode == ConnectionMode.auto && isLanBase) {
-            currentBase = _normalizeBaseUrl(_tunnelUrl);
+          final nextBase = _nextAutoFallbackBase(currentBase, visitedBases);
+          if (nextBase != null) {
+            visitedBases.add(nextBase);
+            currentBase = nextBase;
             continue;
           }
           _tripCircuitBreaker();
@@ -1299,8 +1462,10 @@ class ApiClient extends ChangeNotifier {
         _resetCircuitBreaker(currentBase);
         return _handleResponse(res);
       } on SocketException catch (e) {
-        if (attempt == 0 && _connectionMode == ConnectionMode.auto && isLanBase) {
-          currentBase = _normalizeBaseUrl(_tunnelUrl);
+        final nextBase = _nextAutoFallbackBase(currentBase, visitedBases);
+        if (nextBase != null) {
+          visitedBases.add(nextBase);
+          currentBase = nextBase;
           continue;
         }
         _tripCircuitBreaker();

@@ -263,6 +263,8 @@ class _CashWalletsScreenState extends State<CashWalletsScreen> with SingleTicker
                       Expanded(
                         child: TextField(
                           controller: amountCtrl,
+                          textDirection: TextDirection.ltr,
+                          textAlign: TextAlign.right,
                           keyboardType: const TextInputType.numberWithOptions(decimal: true),
                           onChanged: (_) => setSheetState(() {}),
                           decoration: const InputDecoration(labelText: 'المبلغ *'),
@@ -304,6 +306,8 @@ class _CashWalletsScreenState extends State<CashWalletsScreen> with SingleTicker
                         Expanded(
                           child: TextField(
                             controller: rateCtrl,
+                            textDirection: TextDirection.ltr,
+                            textAlign: TextAlign.right,
                             keyboardType: const TextInputType.numberWithOptions(decimal: true),
                             onChanged: (_) => setSheetState(() {}),
                             decoration: const InputDecoration(labelText: 'سعر الصرف (اختياري)'),
@@ -331,6 +335,8 @@ class _CashWalletsScreenState extends State<CashWalletsScreen> with SingleTicker
                     const SizedBox(height: 10),
                     TextField(
                       controller: feeCtrl,
+                      textDirection: TextDirection.ltr,
+                      textAlign: TextAlign.right,
                       keyboardType: const TextInputType.numberWithOptions(decimal: true),
                       decoration: const InputDecoration(labelText: 'رسوم التحويل (إن وجدت)'),
                     ),

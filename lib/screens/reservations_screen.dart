@@ -671,6 +671,8 @@ class _ReservationsScreenState extends State<ReservationsScreen>
                         child: TextField(
                           controller: qtyCtrl,
                           onChanged: (_) => setSheet(() {}),
+                          textDirection: TextDirection.ltr,
+                          textAlign: TextAlign.right,
                           keyboardType: const TextInputType.numberWithOptions(decimal: true),
                           decoration: InputDecoration(
                             labelText: 'الكمية',
@@ -684,6 +686,8 @@ class _ReservationsScreenState extends State<ReservationsScreen>
                         child: TextField(
                           controller: priceCtrl,
                           onChanged: (_) => setSheet(() {}),
+                          textDirection: TextDirection.ltr,
+                          textAlign: TextAlign.right,
                           keyboardType: const TextInputType.numberWithOptions(decimal: true),
                           decoration: InputDecoration(
                             labelText: 'سعر البيع',
@@ -697,6 +701,8 @@ class _ReservationsScreenState extends State<ReservationsScreen>
                         child: TextField(
                           controller: discCtrl,
                           onChanged: (_) => setSheet(() {}),
+                          textDirection: TextDirection.ltr,
+                          textAlign: TextAlign.right,
                           keyboardType: const TextInputType.numberWithOptions(decimal: true),
                           decoration: InputDecoration(
                             labelText: 'خصم للوحدة',
@@ -1927,6 +1933,8 @@ class _ReservationsScreenState extends State<ReservationsScreen>
                         const Divider(height: 16),
                         TextField(
                           controller: _depositCtrl,
+                          textDirection: TextDirection.ltr,
+                          textAlign: TextAlign.right,
                           keyboardType: const TextInputType.numberWithOptions(decimal: true),
                           onChanged: (_) => setState(() {}),
                           decoration: InputDecoration(
@@ -2529,6 +2537,8 @@ class _ReservationDetailSheetState extends State<_ReservationDetailSheet> {
               children: [
                 TextField(
                   controller: amtCtrl,
+                  textDirection: TextDirection.ltr,
+                  textAlign: TextAlign.right,
                   keyboardType: const TextInputType.numberWithOptions(decimal: true),
                   decoration: const InputDecoration(labelText: 'المبلغ (ريال)', border: OutlineInputBorder()),
                 ),
@@ -3004,6 +3014,8 @@ class _ReservationDetailSheetState extends State<_ReservationDetailSheet> {
                         Expanded(
                           child: TextField(
                             controller: qtyCtrl,
+                            textDirection: TextDirection.ltr,
+                            textAlign: TextAlign.right,
                             keyboardType: const TextInputType.numberWithOptions(decimal: true),
                             decoration: const InputDecoration(labelText: 'الكمية', border: OutlineInputBorder(), isDense: true),
                           ),
@@ -3012,6 +3024,8 @@ class _ReservationDetailSheetState extends State<_ReservationDetailSheet> {
                         Expanded(
                           child: TextField(
                             controller: priceCtrl,
+                            textDirection: TextDirection.ltr,
+                            textAlign: TextAlign.right,
                             keyboardType: const TextInputType.numberWithOptions(decimal: true),
                             decoration: const InputDecoration(labelText: 'السعر', border: OutlineInputBorder(), isDense: true),
                           ),

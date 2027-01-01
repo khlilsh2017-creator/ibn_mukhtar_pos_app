@@ -6,9 +6,11 @@ import '../core/local_store.dart';
 import '../core/app_theme.dart';
 import '../core/formatters.dart';
 import '../core/pdf_invoice_service.dart';
+import '../core/utils/smart_promo_pricing.dart';
 import '../widgets/quick_toast.dart';
 import '../widgets/notifications_sheet.dart';
 import '../widgets/store_inbox_view.dart';
+import '../widgets/server_route_switcher.dart';
 import 'add_order_screen.dart';
 import 'drivers_screen.dart';
 
@@ -111,6 +113,31 @@ class _OrdersScreenState extends State<OrdersScreen> with SingleTickerProviderSt
         if (!hay.contains(q)) return false;
       }
       return true;
+    }).toList();
+  }
+
+  Future<List<Map<String, dynamic>>> _resolveItemsWithPromo(
+    Map<String, dynamic> fullOrder,
+    List<Map<String, dynamic>> rawItems,
+  ) async {
+    final enabled = SmartPromoPricing.isPromoEnabledFromRecord(fullOrder, rawItems);
+    if (!enabled) return rawItems;
+    final settings = await SmartPromoPricing.loadSettings();
+    return rawItems.map((it) {
+      final copy = Map<String, dynamic>.from(it);
+      final existingDop = Fmt.toDouble(copy['display_original_price']);
+      if (existingDop <= 0) {
+        final up = Fmt.toDouble(copy['unit_price'] ?? copy['price']);
+        final disc = Fmt.toDouble(copy['discount'] ?? copy['item_discount']);
+        final dop = SmartPromoPricing.computeDisplayOriginalPrice(
+          unitPrice: up,
+          manualDiscount: disc,
+          enabled: true,
+          level: settings.level,
+        );
+        if (dop != null) copy['display_original_price'] = dop;
+      }
+      return copy;
     }).toList();
   }
 
@@ -381,6 +408,7 @@ class _OrdersScreenState extends State<OrdersScreen> with SingleTickerProviderSt
                           label: const Text('طباعة الفاتورة'),
                           onPressed: () async {
                             await ensureOrderDetails(setSheetState, ctx);
+                            final printItems = await _resolveItemsWithPromo(fullOrder, orderItems);
                             final bytes = await PdfInvoiceService.buildInvoicePdf(
                               title: 'فاتورة طلب إنترنت',
                               invoiceNumber: '#$id',
@@ -391,7 +419,7 @@ class _OrdersScreenState extends State<OrdersScreen> with SingleTickerProviderSt
                               paymentMethod: (fullOrder['payment_method'] ?? '').toString(),
                               driverName: (fullOrder['driver_name'] ?? '').toString(),
                               statusText: (fullOrder['status'] ?? status).toString(),
-                              items: orderItems,
+                              items: printItems,
                               subTotal: Fmt.toDouble(fullOrder['subtotal'] ?? total),
                               discount: _resolveOrderDiscount(fullOrder),
                               deliveryFee: Fmt.toDouble(fullOrder['delivery_fee']),
@@ -411,6 +439,7 @@ class _OrdersScreenState extends State<OrdersScreen> with SingleTickerProviderSt
                           label: const Text('مشاركة PDF'),
                           onPressed: () async {
                             await ensureOrderDetails(setSheetState, ctx);
+                            final printItems = await _resolveItemsWithPromo(fullOrder, orderItems);
                             final bytes = await PdfInvoiceService.buildInvoicePdf(
                               title: 'فاتورة طلب إنترنت',
                               invoiceNumber: '#$id',
@@ -421,7 +450,7 @@ class _OrdersScreenState extends State<OrdersScreen> with SingleTickerProviderSt
                               paymentMethod: (fullOrder['payment_method'] ?? '').toString(),
                               driverName: (fullOrder['driver_name'] ?? '').toString(),
                               statusText: (fullOrder['status'] ?? status).toString(),
-                              items: orderItems,
+                              items: printItems,
                               subTotal: Fmt.toDouble(fullOrder['subtotal'] ?? total),
                               discount: _resolveOrderDiscount(fullOrder),
                               deliveryFee: Fmt.toDouble(fullOrder['delivery_fee']),
@@ -444,6 +473,7 @@ class _OrdersScreenState extends State<OrdersScreen> with SingleTickerProviderSt
                           label: const Text('صورة'),
                           onPressed: () async {
                             await ensureOrderDetails(setSheetState, ctx);
+                            final printItems = await _resolveItemsWithPromo(fullOrder, orderItems);
                             final bytes = await PdfInvoiceService.buildInvoicePdf(
                               title: 'فاتورة طلب إنترنت',
                               invoiceNumber: '#$id',
@@ -454,7 +484,7 @@ class _OrdersScreenState extends State<OrdersScreen> with SingleTickerProviderSt
                               paymentMethod: (fullOrder['payment_method'] ?? '').toString(),
                               driverName: (fullOrder['driver_name'] ?? '').toString(),
                               statusText: (fullOrder['status'] ?? status).toString(),
-                              items: orderItems,
+                              items: printItems,
                               subTotal: Fmt.toDouble(fullOrder['subtotal'] ?? total),
                               discount: _resolveOrderDiscount(fullOrder),
                               deliveryFee: Fmt.toDouble(fullOrder['delivery_fee']),
@@ -634,6 +664,12 @@ class _OrdersScreenState extends State<OrdersScreen> with SingleTickerProviderSt
       appBar: AppBar(
         title: const Text('إدارة طلبات الإنترنت'),
         actions: [
+          ServerRouteChipButton(
+            onServerChanged: () {
+              _loadOrders();
+              StoreInboxController.instance.refreshPendingCount();
+            },
+          ),
           IconButton(
             icon: const Icon(Icons.refresh),
             onPressed: () {

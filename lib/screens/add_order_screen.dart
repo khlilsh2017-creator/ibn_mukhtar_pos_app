@@ -19,6 +19,7 @@ import '../widgets/image_annotator_dialog.dart';
 import '../widgets/quick_toast.dart';
 import '../widgets/store_inbox_view.dart';
 import '../widgets/product_type_badge.dart';
+import '../widgets/server_route_switcher.dart';
 import 'server_settings_screen.dart';
 
 class _OrderLine {
@@ -877,6 +878,9 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
     final cInfo = _currencyInfoById(currId);
     final rate = cInfo['rate'] as double;
 
+    final draftPromoEnabled = d['promo_display_enabled'] == true ||
+        d['promo_display_enabled'] == 1 ||
+        (d['promo_display_enabled'] == null && _promoDisplayEnabled);
     final rawList = (d['items'] is List) ? (d['items'] as List) : [];
     final rawItemsBase = <Map<String, dynamic>>[];
     double grossBase = 0.0;
@@ -886,6 +890,12 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
       final line = _OrderLine.fromJson(Map<String, dynamic>.from(e));
       grossBase += line.unitPrice * line.quantity;
       netAfterItemDiscBase += line.netTotal;
+      final dop = SmartPromoPricing.computeDisplayOriginalPrice(
+        unitPrice: line.unitPrice,
+        manualDiscount: line.discount,
+        enabled: draftPromoEnabled,
+        level: _promoLevel,
+      );
       rawItemsBase.add({
         'product_id': line.productId,
         'product_name': line.name,
@@ -895,6 +905,7 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
         'quantity': line.quantity,
         'unit_price': line.unitPrice,
         'discount': line.discount,
+        if (dop != null) 'display_original_price': dop,
         'note': line.note,
         'notes': line.note,
         'line_total': line.netTotal,
@@ -1599,6 +1610,7 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
       'items': _items.map((e) => e.toJson()).toList(),
       'discount': _discountCtrl.text,
       'discount_type': _orderDiscountType,
+      'promo_display_enabled': _promoDisplayEnabled,
       'delivery_fee': _deliveryFeeCtrl.text,
       'delivery_fee_payment': _deliveryFeePayment,
       'payment_method': _paymentMethod,
@@ -1667,6 +1679,9 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
       }
       _discountCtrl.text = Fmt.toDouble(d['discount']) > 0 ? (d['discount'] ?? '').toString() : '';
       _orderDiscountType = (d['discount_type'] ?? 'fixed').toString();
+      if (d.containsKey('promo_display_enabled')) {
+        _promoDisplayEnabled = d['promo_display_enabled'] == true || d['promo_display_enabled'] == 1;
+      }
       _deliveryFeeCtrl.text = Fmt.toDouble(d['delivery_fee']) > 0 ? (d['delivery_fee'] ?? '').toString() : '';
       _deliveryFeePayment = (d['delivery_fee_payment'] ?? 'مع الطلب').toString();
       _paymentMethod = (d['payment_method'] ?? 'عند الاستلام').toString();
@@ -2116,6 +2131,8 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                     Expanded(
                       child: TextField(
                         controller: priceCtrl,
+                        textDirection: TextDirection.ltr,
+                        textAlign: TextAlign.right,
                         keyboardType: const TextInputType.numberWithOptions(decimal: true),
                         decoration: const InputDecoration(labelText: 'سعر البيع *'),
                       ),
@@ -2124,6 +2141,8 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                     Expanded(
                       child: TextField(
                         controller: costCtrl,
+                        textDirection: TextDirection.ltr,
+                        textAlign: TextAlign.right,
                         keyboardType: const TextInputType.numberWithOptions(decimal: true),
                         decoration: const InputDecoration(labelText: 'سعر التكلفة'),
                       ),
@@ -2344,6 +2363,8 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                       Expanded(
                         child: TextField(
                           controller: qtyCtrl,
+                          textDirection: TextDirection.ltr,
+                          textAlign: TextAlign.right,
                           keyboardType: const TextInputType.numberWithOptions(decimal: true),
                           decoration: const InputDecoration(labelText: 'الكمية', prefixIcon: Icon(Icons.numbers)),
                           onChanged: (_) => setSheetState(() {}),
@@ -2353,6 +2374,8 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                       Expanded(
                         child: TextField(
                           controller: priceCtrl,
+                          textDirection: TextDirection.ltr,
+                          textAlign: TextAlign.right,
                           keyboardType: const TextInputType.numberWithOptions(decimal: true),
                           decoration: InputDecoration(labelText: 'سعر الوحدة ($_orderCurrCode)', prefixIcon: const Icon(Icons.sell_outlined)),
                           onChanged: (_) => setSheetState(() {}),
@@ -2363,6 +2386,8 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                   const SizedBox(height: 10),
                   TextField(
                     controller: discCtrl,
+                    textDirection: TextDirection.ltr,
+                    textAlign: TextAlign.right,
                     keyboardType: const TextInputType.numberWithOptions(decimal: true),
                     decoration: InputDecoration(
                       labelText: 'خصم ثابت على القطعة ($_orderCurrCode)',
@@ -3273,7 +3298,24 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
     try {
       final res = await ApiClient.instance.get('/online-orders/$orderId', query: {'no_filter': 1});
       final ord = (res is Map && res['order'] is Map) ? Map<String, dynamic>.from(res['order']) : Map<String, dynamic>.from(res as Map);
-      final items = ApiClient.extractList(ord['items'] ?? res, ['items', 'order_items', 'data']);
+      final rawItems = ApiClient.extractList(ord['items'] ?? res, ['items', 'order_items', 'data']);
+      final ordPromoEnabled = SmartPromoPricing.isPromoEnabledFromRecord(ord, rawItems);
+      final items = rawItems.map((it) {
+        final copy = Map<String, dynamic>.from(it);
+        final existingDop = Fmt.toDouble(copy['display_original_price']);
+        if (ordPromoEnabled && existingDop <= 0) {
+          final up = Fmt.toDouble(copy['unit_price'] ?? copy['price']);
+          final disc = Fmt.toDouble(copy['discount'] ?? copy['item_discount']);
+          final dop = SmartPromoPricing.computeDisplayOriginalPrice(
+            unitPrice: up,
+            manualDiscount: disc,
+            enabled: true,
+            level: _promoLevel,
+          );
+          if (dop != null) copy['display_original_price'] = dop;
+        }
+        return copy;
+      }).toList();
       final split = PdfInvoiceService.splitOrderAndDriverNotes((ord['notes'] ?? '').toString(), null);
       final ordCurrId = ord['currency_id'] != null ? Fmt.toInt(ord['currency_id']) : null;
       await _printOrderPdfConverted(
@@ -4423,6 +4465,15 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
       final qty = Fmt.toDouble(e['quantity'], 1.0);
       final unit = Fmt.toDouble(e['unitPrice'] ?? e['unit_price']);
       final disc = Fmt.toDouble(e['discount']);
+      final existingDop = Fmt.toDouble(e['display_original_price'] ?? e['displayOriginalPrice']);
+      final dop = existingDop > unit + 0.001
+          ? existingDop
+          : SmartPromoPricing.computeDisplayOriginalPrice(
+              unitPrice: unit,
+              manualDiscount: disc,
+              enabled: item.promoDisplayEnabled,
+              level: _promoLevel,
+            );
       return {
         'product_id': Fmt.toInt(e['productId'] ?? e['product_id']),
         'product_name': (e['name'] ?? e['product_name'] ?? 'صنف').toString(),
@@ -4433,6 +4484,7 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
         'quantity': qty,
         'unit_price': unit,
         'discount': disc,
+        if (dop != null) 'display_original_price': dop,
         'note': (e['note'] ?? '').toString(),
         'line_total': ((unit - disc).clamp(0.0, double.infinity)) * qty,
       };
@@ -4512,9 +4564,7 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
         listenable: Listenable.merge([queue, api]),
         builder: (ctx, _) {
           final all = queue.allItems;
-          final routeColor = api.activeRoute == ActiveRouteState.lan
-              ? AppTheme.success
-              : (api.activeRoute == ActiveRouteState.tunnel ? AppTheme.primary : AppTheme.warning);
+          final routeColor = ServerRouteChipButton.routeSolidColor(api.activeRoute);
           return DraggableScrollableSheet(
             expand: false,
             initialChildSize: 0.78,
@@ -4546,9 +4596,7 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                     child: Row(
                       children: [
                         Icon(
-                          api.activeRoute == ActiveRouteState.lan
-                              ? Icons.wifi
-                              : (api.activeRoute == ActiveRouteState.tunnel ? Icons.cloud_done_outlined : Icons.cloud_off),
+                          ServerRouteChipButton.routeIcon(api.activeRoute),
                           size: 18,
                           color: routeColor,
                         ),
@@ -4759,48 +4807,12 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
         ),
         actions: [
           ListenableBuilder(
-            listenable: Listenable.merge([ApiClient.instance, OfflineOrderQueue.instance]),
-            builder: (_, __) {
-              final api = ApiClient.instance;
-              final pending = OfflineOrderQueue.instance.pendingCount;
-              final col = api.activeRoute == ActiveRouteState.lan
-                  ? AppTheme.success
-                  : (api.activeRoute == ActiveRouteState.tunnel ? AppTheme.primary : AppTheme.warning);
-              final shortTxt = api.activeRoute == ActiveRouteState.lan
-                  ? 'محلي'
-                  : (api.activeRoute == ActiveRouteState.tunnel ? 'سحابي' : 'أوفلاين');
-              return Padding(
-                padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 2),
-                child: InkWell(
-                  borderRadius: BorderRadius.circular(18),
-                  onTap: _openOfflineOrdersModal,
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                    decoration: BoxDecoration(
-                      color: col.withOpacity(0.14),
-                      borderRadius: BorderRadius.circular(18),
-                      border: Border.all(color: col.withOpacity(0.45)),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Container(width: 7, height: 7, decoration: BoxDecoration(color: col, shape: BoxShape.circle)),
-                        const SizedBox(width: 4),
-                        Text(shortTxt, style: TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: col)),
-                        if (pending > 0) ...[
-                          const SizedBox(width: 5),
-                          Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
-                            decoration: BoxDecoration(color: AppTheme.danger, borderRadius: BorderRadius.circular(10)),
-                            child: Text('$pending', style: const TextStyle(color: Colors.white, fontSize: 10, fontWeight: FontWeight.w900)),
-                          ),
-                        ],
-                      ],
-                    ),
-                  ),
-                ),
-              );
-            },
+            listenable: OfflineOrderQueue.instance,
+            builder: (_, __) => ServerRouteChipButton(
+              pendingOfflineCount: OfflineOrderQueue.instance.pendingCount,
+              onOpenOfflineQueue: _openOfflineOrdersModal,
+              onServerChanged: () => _loadData(forceSettings: true),
+            ),
           ),
           Padding(
             padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 2),
@@ -5406,6 +5418,8 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                                   Expanded(
                                     child: TextField(
                                       controller: _deliveryFeeCtrl,
+                                      textDirection: TextDirection.ltr,
+                                      textAlign: TextAlign.right,
                                       keyboardType: const TextInputType.numberWithOptions(decimal: true),
                                       onChanged: (_) {
                                         setState(() {});
@@ -5442,6 +5456,8 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                                       flex: 2,
                                       child: TextField(
                                         controller: _discountCtrl,
+                                        textDirection: TextDirection.ltr,
+                                        textAlign: TextAlign.right,
                                         keyboardType: const TextInputType.numberWithOptions(decimal: true),
                                         onChanged: (_) {
                                           setState(() {});
@@ -5521,6 +5537,8 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                                       Expanded(
                                         child: TextField(
                                           controller: _prepaidWalletCtrl,
+                                          textDirection: TextDirection.ltr,
+                                          textAlign: TextAlign.right,
                                           keyboardType: const TextInputType.numberWithOptions(decimal: true),
                                           onChanged: (_) => setState(() => _recalcMixedFromWallet()),
                                           decoration: InputDecoration(labelText: 'مدفوع محفظة ($_orderCurrCode)', isDense: true),
@@ -5530,6 +5548,8 @@ class _AddOrderScreenState extends State<AddOrderScreen> {
                                       Expanded(
                                         child: TextField(
                                           controller: _remainingCashCtrl,
+                                          textDirection: TextDirection.ltr,
+                                          textAlign: TextAlign.right,
                                           keyboardType: const TextInputType.numberWithOptions(decimal: true),
                                           onChanged: (_) => setState(() => _recalcMixedFromCash()),
                                           decoration: InputDecoration(labelText: 'الباقي عند الموصل ($_orderCurrCode)', isDense: true),

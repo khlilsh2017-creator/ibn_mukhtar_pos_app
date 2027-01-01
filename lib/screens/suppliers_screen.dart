@@ -393,6 +393,8 @@ class _SuppliersScreenState extends State<SuppliersScreen> {
                         flex: 2,
                         child: TextField(
                           controller: amountCtrl,
+                          textDirection: TextDirection.ltr,
+                          textAlign: TextAlign.right,
                           keyboardType: const TextInputType.numberWithOptions(decimal: true),
                           onChanged: (_) => setSheetState(() {}),
                           decoration: InputDecoration(
@@ -425,6 +427,8 @@ class _SuppliersScreenState extends State<SuppliersScreen> {
                       Expanded(
                         child: TextField(
                           controller: rateCtrl,
+                          textDirection: TextDirection.ltr,
+                          textAlign: TextAlign.right,
                           keyboardType: const TextInputType.numberWithOptions(decimal: true),
                           decoration: const InputDecoration(labelText: 'سعر الصرف'),
                         ),
@@ -478,6 +482,8 @@ class _SuppliersScreenState extends State<SuppliersScreen> {
                     const SizedBox(height: 10),
                     TextField(
                       controller: cashCtrl,
+                      textDirection: TextDirection.ltr,
+                      textAlign: TextAlign.right,
                       keyboardType: TextInputType.number,
                       onChanged: (_) => setSheetState(() {}),
                       decoration: const InputDecoration(labelText: 'المبلغ النقدي (الصندوق)'),
@@ -500,6 +506,8 @@ class _SuppliersScreenState extends State<SuppliersScreen> {
                         Expanded(
                           child: TextField(
                             controller: walletCtrl,
+                            textDirection: TextDirection.ltr,
+                            textAlign: TextAlign.right,
                             keyboardType: TextInputType.number,
                             onChanged: (_) => setSheetState(() {}),
                             decoration: const InputDecoration(labelText: 'المبلغ'),
@@ -527,6 +535,8 @@ class _SuppliersScreenState extends State<SuppliersScreen> {
                           Expanded(
                             child: TextField(
                               controller: wallet2Ctrl,
+                              textDirection: TextDirection.ltr,
+                              textAlign: TextAlign.right,
                               keyboardType: TextInputType.number,
                               onChanged: (_) => setSheetState(() {}),
                               decoration: const InputDecoration(labelText: 'المبلغ'),
@@ -542,6 +552,8 @@ class _SuppliersScreenState extends State<SuppliersScreen> {
                       Expanded(
                         child: TextField(
                           controller: feeCtrl,
+                          textDirection: TextDirection.ltr,
+                          textAlign: TextAlign.right,
                           keyboardType: const TextInputType.numberWithOptions(decimal: true),
                           onChanged: (_) => setSheetState(() {}),
                           decoration: const InputDecoration(labelText: 'رسوم التحويل / الحوالة'),

@@ -5,6 +5,7 @@ import '../core/app_theme.dart';
 import '../core/formatters.dart';
 import '../core/pdf_invoice_service.dart';
 import '../widgets/notifications_sheet.dart';
+import '../widgets/server_route_switcher.dart';
 
 class DriversScreen extends StatefulWidget {
   const DriversScreen({super.key});
@@ -269,6 +270,8 @@ class _DriversScreenState extends State<DriversScreen> {
                         flex: 2,
                         child: TextField(
                           controller: amountCtrl,
+                          textDirection: TextDirection.ltr,
+                          textAlign: TextAlign.right,
                           keyboardType: const TextInputType.numberWithOptions(decimal: true, signed: true),
                           decoration: const InputDecoration(
                             labelText: 'مبلغ التسوية *',
@@ -330,6 +333,8 @@ class _DriversScreenState extends State<DriversScreen> {
                           flex: 2,
                           child: TextField(
                             controller: cashCtrl,
+                            textDirection: TextDirection.ltr,
+                            textAlign: TextAlign.right,
                             keyboardType: TextInputType.number,
                             decoration: const InputDecoration(labelText: 'مبلغ الصندوق (نقد)'),
                           ),
@@ -371,6 +376,8 @@ class _DriversScreenState extends State<DriversScreen> {
                         Expanded(
                           child: TextField(
                             controller: walletCtrl,
+                            textDirection: TextDirection.ltr,
+                            textAlign: TextAlign.right,
                             keyboardType: TextInputType.number,
                             decoration: const InputDecoration(labelText: 'المبلغ'),
                           ),
@@ -400,6 +407,8 @@ class _DriversScreenState extends State<DriversScreen> {
                           Expanded(
                             child: TextField(
                               controller: wallet2Ctrl,
+                              textDirection: TextDirection.ltr,
+                              textAlign: TextAlign.right,
                               keyboardType: TextInputType.number,
                               decoration: const InputDecoration(labelText: 'المبلغ'),
                             ),
@@ -567,6 +576,7 @@ class _DriversScreenState extends State<DriversScreen> {
       appBar: AppBar(
         title: const Text('المناديب وتسوية الحسابات'),
         actions: [
+          ServerRouteChipButton(onServerChanged: _loadData),
           IconButton(icon: const Icon(Icons.refresh), onPressed: _loadData),
           const NotificationBellButton(),
         ],

@@ -480,6 +480,8 @@ class _SaleScreenState extends State<SaleScreen> {
                 Expanded(
                   child: TextField(
                     controller: qtyCtrl,
+                    textDirection: TextDirection.ltr,
+                    textAlign: TextAlign.right,
                     keyboardType: const TextInputType.numberWithOptions(decimal: true),
                     decoration: const InputDecoration(labelText: 'الكمية'),
                   ),
@@ -488,6 +490,8 @@ class _SaleScreenState extends State<SaleScreen> {
                 Expanded(
                   child: TextField(
                     controller: priceCtrl,
+                    textDirection: TextDirection.ltr,
+                    textAlign: TextAlign.right,
                     keyboardType: const TextInputType.numberWithOptions(decimal: true),
                     decoration: const InputDecoration(labelText: 'سعر الوحدة'),
                   ),
@@ -497,6 +501,8 @@ class _SaleScreenState extends State<SaleScreen> {
             const SizedBox(height: 10),
             TextField(
               controller: discCtrl,
+              textDirection: TextDirection.ltr,
+              textAlign: TextAlign.right,
               keyboardType: const TextInputType.numberWithOptions(decimal: true),
               decoration: const InputDecoration(labelText: 'خصم على الوحدة'),
             ),
@@ -1546,6 +1552,8 @@ class _SaleScreenState extends State<SaleScreen> {
                     const SizedBox(height: 10),
                     TextField(
                       controller: _receivedCtrl,
+                      textDirection: TextDirection.ltr,
+                      textAlign: TextAlign.right,
                       keyboardType: TextInputType.number,
                       onChanged: (_) => setSheetState(() {}),
                       decoration: InputDecoration(
@@ -1578,6 +1586,8 @@ class _SaleScreenState extends State<SaleScreen> {
                         Expanded(
                           child: TextField(
                             controller: _cashMixedCtrl,
+                            textDirection: TextDirection.ltr,
+                            textAlign: TextAlign.right,
                             keyboardType: TextInputType.number,
                             decoration: const InputDecoration(labelText: 'المبلغ النقدي'),
                           ),
@@ -1586,6 +1596,8 @@ class _SaleScreenState extends State<SaleScreen> {
                         Expanded(
                           child: TextField(
                             controller: _walletMixedCtrl,
+                            textDirection: TextDirection.ltr,
+                            textAlign: TextAlign.right,
                             keyboardType: TextInputType.number,
                             decoration: const InputDecoration(labelText: 'مبلغ المحفظة 1'),
                           ),
@@ -1616,6 +1628,8 @@ class _SaleScreenState extends State<SaleScreen> {
                         Expanded(
                           child: TextField(
                             controller: _wallet2MixedCtrl,
+                            textDirection: TextDirection.ltr,
+                            textAlign: TextAlign.right,
                             keyboardType: TextInputType.number,
                             decoration: const InputDecoration(labelText: 'مبلغ المحفظة 2'),
                           ),
@@ -1627,6 +1641,8 @@ class _SaleScreenState extends State<SaleScreen> {
                     const SizedBox(height: 10),
                     TextField(
                       controller: _downPaymentCtrl,
+                      textDirection: TextDirection.ltr,
+                      textAlign: TextAlign.right,
                       keyboardType: TextInputType.number,
                       decoration: const InputDecoration(labelText: 'دفعة مقدمة نقدية (اختياري)'),
                     ),
@@ -2336,6 +2352,8 @@ class _SaleScreenState extends State<SaleScreen> {
                                     Expanded(
                                       child: TextField(
                                         controller: _discountCtrl,
+                                        textDirection: TextDirection.ltr,
+                                        textAlign: TextAlign.right,
                                         keyboardType: TextInputType.number,
                                         onChanged: (_) => setState(() {}),
                                         decoration: const InputDecoration(
